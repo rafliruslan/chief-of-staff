@@ -150,8 +150,10 @@ over once and deleted first: a crashed bridge loses it rather than replaying an
 action in a logged-in browser.
 
 **WhatsApp.** A number linked to a browser has no socket, so `whatsapp.mjs`
-wakes every minute, reads the chat list in WhatsApp Web, and answers the few
-chats named in its config. Four rules, each against a real failure:
+wakes every five minutes, reads the chat list in WhatsApp Web, and answers the
+few chats named in its config. Not every minute: each wake is a full page load,
+and at that rate WhatsApp started answering 429 to the code its attach screen
+needs, so no file could be sent. Four rules, each against a real failure:
 
 - **Allowlist only.** A chat not in the config is never opened, read or marked
   read. The default `mode: "dry"` opens nothing and logs what it would do.
