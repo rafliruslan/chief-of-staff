@@ -1,0 +1,19 @@
+{
+  "_why": "For sandbox-mcp.mjs. Each repo gets a fixed menu of tasks the agent may run on its work tree in a throwaway Linux VM (apple/container). install runs with network and should switch lifecycle scripts off; tasks run with no network. gitRoot is where repos-mcp keeps each repo's git dir (<gitRoot>/<repo>.git).",
+  "workRoot": "~/agent-workspace/repos",
+  "gitRoot": "~/.config/agentic-browser/git",
+  "cacheRoot": "~/.local/state/agent-sandbox-cache",
+  "limits": { "cpus": 4, "memory": "6G", "installTimeoutSec": 600, "taskTimeoutSec": 900, "logTailBytes": 6000 },
+  "repos": {
+    "landing-page": {
+      "image": "node:22",
+      "install": "npm ci --ignore-scripts --no-audit --no-fund",
+      "tasks": { "build": "npm run build", "test": "npm test" }
+    },
+    "backend": {
+      "image": "golang:1.25",
+      "install": "go mod download",
+      "tasks": { "build": "go build ./...", "vet": "go vet ./...", "test": "go test ./..." }
+    }
+  }
+}
