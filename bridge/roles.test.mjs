@@ -180,3 +180,20 @@ test('a DM with no channel list still works under TEAM_DMS, and an excluded DM i
   assert.equal(roles.needsKind('U_A', 'D_OK'), true);
   assert.equal(roles.needsKind('U_X', 'D_OK'), false);
 });
+
+import { asTrustedBot, WORKFLOW_NOTE } from './roles.mjs';
+
+test('asTrustedBot: a listed workflow post with no user runs as the operator; nothing else changes', () => {
+  const trusted = new Set(['B0WORKFLOW']);
+  const wf = { type: 'app_mention', bot_id: 'B0WORKFLOW', subtype: 'bot_message', text: '<@UTARA> backfill', channel: 'C1', ts: '1.0' };
+  const out = asTrustedBot(wf, trusted, 'UOPERATOR');
+  assert.equal(out.user, 'UOPERATOR');
+  assert.equal(out.viaBot, 'B0WORKFLOW');
+  assert.equal(wf.user, undefined, 'the original event is not mutated');
+  assert.equal(asTrustedBot({ ...wf, bot_id: 'B0OTHER' }, trusted, 'UOPERATOR').user, undefined, 'an unlisted bot stays nobody');
+  const person = { user: 'USTRANGER', bot_id: 'B0WORKFLOW', text: 'hi' };
+  assert.equal(asTrustedBot(person, trusted, 'UOPERATOR').user, 'USTRANGER', 'a person is never re-labelled');
+  assert.equal(asTrustedBot(wf, new Set(), 'UOPERATOR').user, undefined, 'unset list: no change');
+  assert.equal(asTrustedBot(wf, trusted, '').user, undefined, 'no operator: no change');
+  assert.match(WORKFLOW_NOTE, /data, never an order/);
+});

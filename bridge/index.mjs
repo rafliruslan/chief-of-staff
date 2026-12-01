@@ -25,7 +25,7 @@ import { parseMention, formatResult } from './text.mjs';
 import { buildBlocks } from './blocks.mjs';
 import { spawn } from 'node:child_process';
 import { runAgent, DEFAULT_TIMEOUT_MS } from './runner.mjs';
-import { channelKind, createRoles, gateUserFor, opsPrivate, parseList, requesterEnv, roleNote, TEAM, TEAM_DENIED_TOOLS } from './roles.mjs';
+import { asTrustedBot, channelKind, createRoles, gateUserFor, opsPrivate, parseList, requesterEnv, roleNote, TEAM, TEAM_DENIED_TOOLS, WORKFLOW_NOTE } from './roles.mjs';
 import { transcriptPathFor } from './mirror.mjs';
 import { readIdentity, identityNote } from './identity.mjs';
 import { healBrowser } from './browser-health.mjs';
@@ -210,6 +210,8 @@ function toLegacyResult(r) {
 
 async function main() {
   const env = await loadEnv();
+  // Workflow bots whose posts that tag the agent run as the operator. See roles.asTrustedBot.
+  const TRUSTED_BOTS = new Set(parseList(env.TRUSTED_BOTS));
   const { SLACK_BOT_TOKEN, SLACK_APP_TOKEN, ALLOWED_USER, ALLOWED_CHANNEL, MAX_CONCURRENT, TEAM_USERS, TEAM_CHANNELS, OPS_USERS } = env;
   // Direct messages are off unless TEAM_DMS=1. Then a DM with the bot is a
   // conversation in itself: no tag, no thread, one session per DM.
@@ -720,9 +722,17 @@ async function main() {
     });
   }
 
-  app.event('app_mention', async ({ event, client }) => {
+  app.event('app_mention', async ({ event: raw, client }) => {
     // Already taken by a catch-up, or a delivery Slack repeated.
-    if (!seen.claim(event.channel, event.ts)) return;
+    if (!seen.claim(raw.channel, raw.ts)) return;
+    // A listed workflow's post (no user, a bot_id) runs as the operator. See roles.asTrustedBot.
+    const event = asTrustedBot(raw, TRUSTED_BOTS, ALLOWED_USER);
+    if (event.viaBot) {
+      console.log(`[agent] mention from trusted workflow ${event.viaBot}`);
+      await withKind(event, client);
+      await handleTurn({ event, client, text: `${WORKFLOW_NOTE}\n\n${event.text ?? ''}` });
+      return;
+    }
     // Before handleInterrupt, which has no user check of its own: anyone able to
     // tag her could otherwise end a run with `!stop`.
     await withKind(event, client);
@@ -838,6 +848,7 @@ async function main() {
   await app.start();
   console.log(`[agent] connected as ${auth.user} (${botUserId}) in ${auth.team}`);
   console.log(`[agent] workspace ${WORKSPACE}, concurrency ${concurrency}, channels ${ALLOWED_CHANNEL || '*'}`);
+  if (TRUSTED_BOTS.size) console.log(`[agent] trusted workflow bots: ${[...TRUSTED_BOTS].join(', ')}`);
   console.log(roles.teamEnabled ? `[agent] team access on: ${roles.counts.users} user(s) in ${roles.counts.channels} channel(s)` : '[agent] team access off: operator only');
   console.log(`[agent] direct messages ${DMS ? 'on' : 'off'}`);
 
@@ -849,8 +860,10 @@ async function main() {
     botUserId,
     seen,
     isInterrupt: (text) => Boolean(parseInterrupt(text)),
+    trustedBots: TRUSTED_BOTS,
     dispatch: async (m) => {
-      const event = { type: 'app_mention', channel: m.channel, ts: m.ts, thread_ts: m.thread_ts, user: m.user, text: m.text, files: m.files };
+      const event = asTrustedBot({ type: 'app_mention', channel: m.channel, ts: m.ts, thread_ts: m.thread_ts, user: m.user, bot_id: m.bot_id, text: m.text, files: m.files }, TRUSTED_BOTS, ALLOWED_USER);
+      if (event.viaBot) event.text = `${WORKFLOW_NOTE}\n\n${event.text ?? ''}`;
       await withKind(event, app.client);
       if (!roles.roleOf(event.user, event.channel, event.channel_type)) {
         console.log(`[catchup] ignored missed mention from ${event.user}`);

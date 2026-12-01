@@ -143,3 +143,13 @@ test('the late note gives the send time in UTC', () => {
   assert.match(lateNote('1793005169.599299'), /sent at 2026-10-26T08:59:29Z UTC and reached you late, after the connection dropped\./);
   assert.match(lateNote('1793005169.599299', 'while the bridge restarted'), /reached you late, while the bridge restarted\./);
 });
+
+test('isMention: a listed workflow post that tags the bot counts; other bot posts still do not', () => {
+  const trusted = new Set(['B0WORKFLOW']);
+  const wf = { bot_id: 'B0WORKFLOW', subtype: 'bot_message', text: 'please <@UBOT> backfill', ts: '1.0' };
+  assert.equal(isMention(wf, 'UBOT'), false, 'no list: unchanged');
+  assert.equal(isMention(wf, 'UBOT', trusted), true);
+  assert.equal(isMention({ ...wf, bot_id: 'B0OTHER' }, 'UBOT', trusted), false);
+  assert.equal(isMention({ ...wf, text: 'no tag' }, 'UBOT', trusted), false);
+  assert.equal(isMention({ user: 'U1', text: '<@UBOT> hi', ts: '2.0' }, 'UBOT', trusted), true, 'people unchanged');
+});

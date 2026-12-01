@@ -30,8 +30,12 @@ const toTs = (ms) => (ms / 1000).toFixed(6);
 const tsMs = (ts) => Number.parseFloat(ts) * 1000;
 
 /** A message someone wrote that tags the bot. */
-export function isMention(msg, botUserId) {
-  if (!msg || msg.bot_id || !msg.user || msg.user === botUserId) return false;
+export function isMention(msg, botUserId, trustedBots = null) {
+  if (!msg) return false;
+  // A listed workflow's post has a bot_id and no user; any other app's post is skipped.
+  const trusted = !msg.user && msg.bot_id && trustedBots?.has?.(msg.bot_id);
+  if (!trusted && (msg.bot_id || !msg.user || msg.user === botUserId)) return false;
+  if (trusted && msg.subtype === 'bot_message') return typeof msg.text === 'string' && msg.text.includes(`<@${botUserId}>`);
   if (msg.subtype && msg.subtype !== 'file_share') return false;
   return typeof msg.text === 'string' && msg.text.includes(`<@${botUserId}>`);
 }
@@ -76,7 +80,7 @@ async function pages(call, field, args, max = 20) {
  * first, as `{ channel, ts, thread_ts, user, text, files }`. A channel that
  * fails to read is logged and skipped, not fatal.
  */
-export async function findMissed({ client, botUserId, since, until, threadMs = THREAD_MS, log = console }) {
+export async function findMissed({ client, botUserId, since, until, threadMs = THREAD_MS, log = console, trustedBots = null }) {
   const inWindow = (m) => tsMs(m.ts) >= since && tsMs(m.ts) <= until;
   const channels = await pages((a) => client.users.conversations(a), 'channels', {
     types: TYPES, exclude_archived: true, limit: 200,
@@ -96,9 +100,9 @@ export async function findMissed({ client, botUserId, since, until, threadMs = T
         }
         const candidates = [parent, ...thread.filter((m) => m.ts !== parent.ts)];
         for (const m of candidates) {
-          if (!inWindow(m) || !isMention(m, botUserId)) continue;
+          if (!inWindow(m) || !isMention(m, botUserId, trustedBots)) continue;
           if (answered(m, thread, botUserId)) continue;
-          found.push({ channel: ch.id, ts: m.ts, thread_ts: m.thread_ts, user: m.user, text: m.text, files: m.files });
+          found.push({ channel: ch.id, ts: m.ts, thread_ts: m.thread_ts, user: m.user, bot_id: m.bot_id, text: m.text, files: m.files });
         }
       }
     } catch (err) {
@@ -119,14 +123,14 @@ export function lateNote(ts, why = 'after the connection dropped') {
  * one is running waits for it, so overlapping reconnects do not race to
  * answer the same mention.
  */
-export function createCatchup({ client, botUserId, seen, dispatch, isInterrupt, now = () => Date.now(), log = console }) {
+export function createCatchup({ client, botUserId, seen, dispatch, isInterrupt, trustedBots = null, now = () => Date.now(), log = console }) {
   let chain = Promise.resolve();
   return function catchUp(since, reason) {
     chain = chain.then(async () => {
       const until = now();
       let missed;
       try {
-        missed = await findMissed({ client, botUserId, since, until, log });
+        missed = await findMissed({ client, botUserId, since, until, log, trustedBots });
       } catch (err) {
         log.error?.(`[catchup] ${reason}: scan failed: ${err.data?.error || err.message}`);
         return;
