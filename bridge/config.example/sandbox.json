@@ -1,19 +1,39 @@
 {
-  "_why": "For sandbox-mcp.mjs. Each repo gets a fixed menu of tasks the agent may run on its work tree in a throwaway Linux VM (apple/container). install runs with network and should switch lifecycle scripts off; tasks run with no network. gitRoot is where repos-mcp keeps each repo's git dir (<gitRoot>/<repo>.git).",
+  "_why": "For sandbox-mcp.mjs. Each repo gets a fixed menu of tasks the agent may run on its work tree in throwaway Linux VMs (apple/container). install runs with network and should switch lifecycle scripts off. A task is a command string (runs with no network), or an object: writeback copies changed files back into the work tree when it passes; arg takes one checked value as $ARG; network gives it internet; services start throwaway VMs on a private network with no internet; hostEnv passes a value from a KEY=value file on this Mac (scrubbed from logs). setup runs one named step after install, with network and its own hostEnv. preview serves a task's build output on 127.0.0.1 for the agent's browser. gitRoot is where repos-mcp keeps each repo's git dir (<gitRoot>/<repo>.git).",
   "workRoot": "~/agent-workspace/repos",
   "gitRoot": "~/.config/agentic-browser/git",
   "cacheRoot": "~/.local/state/agent-sandbox-cache",
-  "limits": { "cpus": 4, "memory": "6G", "installTimeoutSec": 600, "taskTimeoutSec": 900, "logTailBytes": 6000 },
+  "limits": { "cpus": 4, "memory": "6G", "installTimeoutSec": 600, "taskTimeoutSec": 900, "logTailBytes": 6000, "serviceReadySec": 90 },
+  "services": {
+    "postgres": {
+      "image": "postgres:17",
+      "env": { "POSTGRES_USER": "dev", "POSTGRES_PASSWORD": "devpass", "POSTGRES_DB": "app" },
+      "ready": "pg_isready -h 127.0.0.1 -U dev -d app",
+      "expose": { "DATABASE_URL": "postgres://dev:devpass@{ip}:5432/app?sslmode=disable" }
+    }
+  },
   "repos": {
     "landing-page": {
       "image": "node:22",
       "install": "npm ci --ignore-scripts --no-audit --no-fund",
-      "tasks": { "build": "npm run build", "test": "npm test" }
+      "tasks": {
+        "build": "npm run build",
+        "test": "npm test",
+        "format": { "cmd": "npx prettier --write .", "writeback": true },
+        "add": { "cmd": "npm install --ignore-scripts --no-audit --no-fund \"$ARG\"", "network": true, "writeback": true, "arg": "npm package, e.g. zod@3.23.8" }
+      },
+      "preview": { "task": "build", "dir": "dist" }
     },
     "backend": {
       "image": "golang:1.25",
       "install": "go mod download",
-      "tasks": { "build": "go build ./...", "vet": "go vet ./...", "test": "go test ./..." }
+      "tasks": {
+        "build": "go build ./...",
+        "test": "go test ./...",
+        "test-integration": { "cmd": "go test ./...", "services": ["postgres"] },
+        "fmt": { "cmd": "gofmt -w .", "writeback": true },
+        "add": { "cmd": "go get \"$ARG\" && go mod tidy", "network": true, "writeback": true, "arg": "Go module with @version" }
+      }
     }
   }
 }
