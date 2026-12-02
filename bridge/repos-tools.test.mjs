@@ -687,3 +687,47 @@ test('ci_logs: every job of the PR head, failed ones with step and log tail; one
   assert.match(one, /not the PR's latest commit/);
   assert.ok((await callTool('ci_logs', { repo: 'app', number: 0 }, ghCtx(fetchFn))).isError);
 });
+
+test('open_pr assigns the PR to its author and asks the repo default or named reviewers', async () => {
+  const cfg = loadRepoConfig(JSON.stringify({
+    org: 'example-org',
+    author: { name: 'Tara (bot)', email: 'bot@users.noreply.github.com' },
+    repos: { site: { base: 'develop', direct: false, reviewers: ['dewi-a1c'] } },
+  }));
+  assert.deepEqual(cfg.repos.site.reviewers, ['dewi-a1c']);
+  assert.throws(() => loadRepoConfig(JSON.stringify({ ...JSON.parse(JSON.stringify(cfg)), repos: { site: { base: 'develop', direct: false, reviewers: ['bad login'] } } })), /reviewers/);
+
+  const { dir, ctx, calls, work } = setup();
+  ctx.config = cfg;
+  ctx.fetchFn = async (url, init = {}) => {
+    calls.push({ url, init });
+    if (url.endsWith('/pulls')) return { ok: true, status: 201, json: async () => ({ number: 12, html_url: 'https://github.com/example-org/site/pull/12', user: { login: 'tara-bot' } }) };
+    if (url.endsWith('/requested_reviewers') && JSON.parse(init.body).reviewers.includes('ghost')) return { ok: false, status: 422, json: async () => ({ message: 'not a collaborator sekret-token' }) };
+    return { ok: true, status: 201, json: async () => ({}) };
+  };
+  await callTool('start_branch', { repo: 'site', name: 'fix' }, ctx);
+  writeFileSync(join(work, 'index.html'), 'changed\n');
+  const pushed = await callTool('push', { repo: 'site', message: 'Fix' }, ctx);
+  assert.equal(pushed.isError, undefined, pushed.content[0].text);
+
+  const r = await callTool('open_pr', { repo: 'site', title: 'Fix' }, ctx);
+  assert.equal(r.isError, undefined, r.content[0].text);
+  assert.match(r.content[0].text, /pull\/12\. Assigned to tara-bot\. Review requested from dewi-a1c\./);
+  const after = calls.filter((c) => c.init.method === 'POST').slice(1);
+  assert.match(after[0].url, /\/issues\/12\/assignees$/);
+  assert.deepEqual(JSON.parse(after[0].init.body), { assignees: ['tara-bot'] });
+  assert.match(after[1].url, /\/pulls\/12\/requested_reviewers$/);
+  assert.deepEqual(JSON.parse(after[1].init.body), { reviewers: ['dewi-a1c'] });
+
+  // Named reviewers replace the default; the author is never asked to review; a refusal keeps the url.
+  calls.length = 0;
+  const named = await callTool('open_pr', { repo: 'site', title: 'Fix', reviewers: ['ghost', 'tara-bot'] }, ctx);
+  assert.equal(named.isError, undefined);
+  assert.match(named.content[0].text, /pull\/12\..*Could not request a review from ghost \(422\)/);
+  assert.doesNotMatch(named.content[0].text, /sekret-token/);
+  // Bad logins are refused before anything reaches GitHub.
+  calls.length = 0;
+  assert.equal((await callTool('open_pr', { repo: 'site', title: 'Fix', reviewers: ['a b'] }, ctx)).isError, true);
+  assert.equal(calls.length, 0);
+  rmSync(dir, { recursive: true });
+});

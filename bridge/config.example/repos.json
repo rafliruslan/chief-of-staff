@@ -1,10 +1,10 @@
 {
-  "_why": "For repos-mcp.mjs. Copy next to the github-token file. direct: true allows straight pushes to main and the base branch, and merges. Use false where a push to the base or main deploys something a person should check first.",
+  "_why": "For repos-mcp.mjs. Copy next to the github-token file. direct: true allows straight pushes to main and the base branch, and merges. Use false where a push to the base or main deploys something a person should check first. reviewers (optional): GitHub logins open_pr asks for a review when the agent names none; open_pr also assigns each PR to the token's own account.",
   "org": "your-org",
   "author": { "name": "Agent", "email": "agent@users.noreply.github.com" },
   "workRoot": "~/agent-workspace/repos",
   "repos": {
     "landing-page": { "base": "develop", "direct": true },
-    "backend": { "base": "develop", "direct": false }
+    "backend": { "base": "develop", "direct": false, "reviewers": ["teammate-login"] }
   }
 }

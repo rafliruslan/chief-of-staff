@@ -42,6 +42,9 @@ const FORBIDDEN = [
 ];
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const MAX_REVIEWERS = 5;
+const isLoginList = (v) => Array.isArray(v) && v.length <= MAX_REVIEWERS && v.every((x) => typeof x === 'string' && LOGIN_RE.test(x));
 
 /**
  * What add_file may put in a repo: images, video, audio, fonts and PDFs. Text files the
@@ -107,7 +110,9 @@ export function assetTarget(to) {
  * the server never starts with a list it half understood.
  *
  *   { "org": "...", "author": { "name": "...", "email": "..." },
- *     "repos": { "<repo>": { "base": "develop", "direct": true }, ... } }
+ *     "repos": { "<repo>": { "base": "develop", "direct": true, "reviewers": ["login"] }, ... } }
+ *
+ * `reviewers` is optional: the GitHub logins open_pr asks for a review when Tara names none.
  *
  * Keys starting with `_` are notes and are ignored.
  */
@@ -121,7 +126,9 @@ export function loadRepoConfig(text) {
     if (!NAME_RE.test(name) || name.endsWith('.git')) throw new Error(`repos config: bad repo name ${name}`);
     if (!BRANCH_RE.test(r?.base ?? '') || r.base === 'main') throw new Error(`repos config: ${name} needs a base branch other than main`);
     if (typeof r.direct !== 'boolean') throw new Error(`repos config: ${name} needs direct: true or false`);
-    repos[name] = { base: r.base, direct: r.direct };
+    const reviewers = r.reviewers ?? [];
+    if (!isLoginList(reviewers)) throw new Error(`repos config: ${name} reviewers must be a list of up to ${MAX_REVIEWERS} GitHub logins`);
+    repos[name] = { base: r.base, direct: r.direct, reviewers };
   }
   if (!Object.keys(repos).length) throw new Error('repos config: no repos');
   return { org: c.org, author: { name: String(author.name).trim(), email: author.email }, repos, workRoot: c.workRoot };
@@ -190,8 +197,18 @@ export function toolsFor({ repos }) {
   },
   {
     name: 'open_pr',
-    description: 'Open a pull request from the current pushed tara/ branch into the repo\'s preview branch, or into main if base is given. Returns the PR url, or the existing one.',
-    inputSchema: { type: 'object', properties: { repo: repoArg, title: str('PR title'), body: str('PR description in Markdown'), base: branchArg('Optional, the branch the PR goes into') }, required: ['repo', 'title'] },
+    description: 'Open a pull request from the current pushed tara/ branch into the repo\'s preview branch, or into main if base is given. Assigns it to you and asks for a review from `reviewers`, or from the repo\'s default reviewers when you give none. Returns the PR url, or the existing one.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: repoArg,
+        title: str('PR title'),
+        body: str('PR description in Markdown'),
+        base: branchArg('Optional, the branch the PR goes into'),
+        reviewers: { type: 'array', items: { type: 'string' }, maxItems: MAX_REVIEWERS, description: 'Optional GitHub logins to ask for a review. Leave out to use the repo default.' },
+      },
+      required: ['repo', 'title'],
+    },
   },
   {
     name: 'list_prs',
@@ -487,16 +504,41 @@ export async function callTool(name, args, ctx) {
       const title = String(args.title ?? '').trim();
       if (!title) throw new Error('title is empty.');
       const prBase = pickBranch(args.base, base, 'base');
+      const reviewers = args.reviewers === undefined ? cfg.reviewers : args.reviewers;
+      if (!isLoginList(reviewers)) throw new Error(`reviewers must be a list of up to ${MAX_REVIEWERS} GitHub logins.`);
+      // Assign the PR to its author (the token's account) and ask for reviews. A failure here
+      // is reported next to the PR url, never instead of it.
+      const people = async (pr) => {
+        if (!Number.isInteger(pr?.number)) return '';
+        const notes = [];
+        const self = pr.user?.login;
+        try {
+          if (self) {
+            const a = await fetchFn(`https://api.github.com/repos/${org}/${args.repo}/issues/${pr.number}/assignees`, { method: 'POST', headers, body: JSON.stringify({ assignees: [self] }) });
+            notes.push(a.ok ? `Assigned to ${self}.` : `Could not assign it to ${self} (${a.status}).`);
+          }
+          const want = [...new Set(reviewers)].filter((r) => r.toLowerCase() !== String(self).toLowerCase());
+          if (!want.length) notes.push('No reviewer requested: none given and none set for this repo.');
+          else {
+            const r = await fetchFn(`${api}/${pr.number}/requested_reviewers`, { method: 'POST', headers, body: JSON.stringify({ reviewers: want }) });
+            const d = r.ok ? {} : await r.json().catch(() => ({}));
+            notes.push(r.ok ? `Review requested from ${want.join(', ')}.` : `Could not request a review from ${want.join(', ')} (${r.status}): ${scrub(d.message ?? 'no message', token)}`);
+          }
+        } catch (e) {
+          notes.push(`Could not set the assignee or reviewers: ${scrub(e.message, token)}`);
+        }
+        return ` ${notes.join(' ')}`;
+      };
       const remote = (await git(['ls-remote', '--heads', 'origin', branch], { network: true })).stdout.trim();
       if (!remote) throw new Error(`${branch} is not on GitHub yet. Run push first.`);
       const body = [String(args.body ?? '').trim(), credit].filter(Boolean).join('\n\n');
       const res = await fetchFn(api, { method: 'POST', headers, body: JSON.stringify({ title, body, head: branch, base: prBase }) });
       const data = await res.json().catch(() => ({}));
-      if (res.ok) return text(`PR #${data.number} opened into ${prBase}: ${data.html_url}`);
+      if (res.ok) return text(`PR #${data.number} opened into ${prBase}: ${data.html_url}.${await people(data)}`);
       if (res.status === 422) {
         const list = await fetchFn(`${api}?state=open&head=${org}:${encodeURIComponent(branch)}`, { headers });
         const found = (await list.json().catch(() => []))[0];
-        if (found?.html_url) return text(`A PR for ${branch} is already open: #${found.number} ${found.html_url}`);
+        if (found?.html_url) return text(`A PR for ${branch} is already open: #${found.number} ${found.html_url}.${await people(found)}`);
       }
       throw new Error(`GitHub refused the PR (${res.status}): ${scrub(data.message ?? 'no message', token)}`);
     }
