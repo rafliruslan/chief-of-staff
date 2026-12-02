@@ -44,6 +44,7 @@ const ENV_RE = /^[A-Z_][A-Z0-9_]*$/;
 /** One argument, for things like a package name or a version spec. Never a path out, a flag or shell. */
 export const ARG_RE = /^[A-Za-z0-9@][A-Za-z0-9@/._~^:=<>*+-]{0,150}$/;
 const MAX_WRITEBACK_FILES = 500;
+const ARCHES = ['amd64', 'arm64'];
 const MAX_FILE = 10 * 1024 * 1024;
 const PREVIEW_MINUTES = 20;
 
@@ -54,6 +55,9 @@ export const CACHE_ENV = {
   GOMODCACHE: '/cache/gomod',
   GOCACHE: '/cache/gobuild',
   COMPOSER_CACHE_DIR: '/cache/composer',
+  GRADLE_USER_HOME: '/cache/gradle',
+  ANDROID_HOME: '/cache/android-sdk',
+  ANDROID_USER_HOME: '/cache/android-user',
   CI: '1',
 };
 
@@ -101,7 +105,13 @@ export function loadSandboxConfig(text) {
       if (!setup.cmd) throw new Error(`sandbox.json: ${name}.setup has no cmd`);
       for (const k of Object.keys(setup.hostEnv)) if (!ENV_RE.test(k)) throw new Error(`sandbox.json: bad env name ${k}`);
     }
-    repos[name] = { image: r.image, install: r.install || '', setup, tasks, preview: r.preview || null };
+    if (r.arch && !ARCHES.includes(r.arch)) throw new Error(`sandbox.json: ${name}.arch must be one of ${ARCHES.join(', ')}`);
+    const repoLimits = {};
+    for (const k of ['installTimeoutSec', 'taskTimeoutSec', 'memory', 'cpus']) if (r.limits?.[k] != null) repoLimits[k] = r.limits[k];
+    repos[name] = {
+      image: r.image, arch: r.arch || null, install: r.install || '', installRunsCode: !!r.installRunsCode,
+      setup, tasks, preview: r.preview || null, limits: repoLimits,
+    };
   }
   const limits = { cpus: 4, memory: '6G', installTimeoutSec: 600, taskTimeoutSec: 900, logTailBytes: 6000, serviceReadySec: 90, ...(c.limits || {}) };
   return {
@@ -218,9 +228,12 @@ export function runProc(bin, args, { timeoutSec, onTimeout, spawn = nodeSpawn } 
 }
 
 /** `network`: 'default' (internet), 'none', or the name of an internal network. */
-export function containerArgs({ name, image, workDir, cacheDir, cpus, memory, network = 'none', env = {}, command }) {
+/** `arch` 'amd64' runs an x86 image under Rosetta, for toolchains that ship no arm64 Linux build (Android's aapt2). */
+export function containerArgs({ name, image, workDir, cacheDir, cpus, memory, network = 'none', env = {}, command, arch = null }) {
   const args = ['run', '--rm', '--name', name, '--cpus', String(cpus), '--memory', String(memory),
     '-v', `${workDir}:/work`, '-v', `${cacheDir}:/cache`, '-w', '/work'];
+  // --platform, not --arch: images such as eclipse-temurin also list Windows builds for amd64.
+  if (arch) args.push('--platform', `linux/${arch}`, ...(arch === 'amd64' ? ['--rosetta'] : []));
   if (network !== 'default') args.push('--network', network);
   const all = { ...CACHE_ENV, ...(network === 'default' ? {} : { GOPROXY: 'off' }), ...env };
   for (const [k, v] of Object.entries(all)) args.push('-e', `${k}=${v}`);
@@ -328,7 +341,7 @@ async function sandboxRun({ config, repoName, taskName, arg, run, exec = execP }
   const tmp = await mkdtemp('/private/tmp/agent-sandbox-');
   const workDir = join(tmp, 'work');
   const cacheDir = config.cacheRoot;
-  const { cpus, memory, installTimeoutSec, taskTimeoutSec, logTailBytes } = config.limits;
+  const { cpus, memory, installTimeoutSec, taskTimeoutSec, logTailBytes } = { ...config.limits, ...(repo.limits || {}) };
   const kill = (n) => () => { execFile(config.containerBin, ['kill', n], () => execFile(config.containerBin, ['rm', n], () => {})); };
   const secrets = [];
   const scrubbed = (s) => secrets.reduce((acc, v) => (v ? acc.split(v).join('***') : acc), String(s));
@@ -356,8 +369,8 @@ async function sandboxRun({ config, repoName, taskName, arg, run, exec = execP }
 
     if (repo.install) {
       const n = `${id}-install`;
-      const r = await run(config.containerBin, containerArgs({ name: n, image: repo.image, workDir, cacheDir, cpus, memory, network: 'default', command: repo.install }), { timeoutSec: installTimeoutSec, onTimeout: kill(n) });
-      lines.push(`install (network on, scripts off): exit ${r.code}${r.timedOut ? ', TIMED OUT' : ''}, ${Math.round(r.ms / 1000)} s`);
+      const r = await run(config.containerBin, containerArgs({ name: n, image: repo.image, arch: repo.arch, workDir, cacheDir, cpus, memory, network: 'default', command: repo.install }), { timeoutSec: installTimeoutSec, onTimeout: kill(n) });
+      lines.push(`install (network on, ${repo.installRunsCode ? "runs the build's own scripts" : 'scripts off'}): exit ${r.code}${r.timedOut ? ', TIMED OUT' : ''}, ${Math.round(r.ms / 1000)} s`);
       if (r.code !== 0 || r.timedOut) {
         lines.push('', tail(r.out, logTailBytes), '', `Result: install failed, so ${taskName} did not run.`);
         return { lines, ok: false, workDir, cleanup };
@@ -381,7 +394,7 @@ async function sandboxRun({ config, repoName, taskName, arg, run, exec = execP }
       const senv = await hostValues(repo.setup.hostEnv, 'setup');
       if (!senv) return { lines, ok: false, workDir, cleanup };
       const n = `${id}-setup`;
-      const r = await run(config.containerBin, containerArgs({ name: n, image: repo.image, workDir, cacheDir, cpus, memory, network: 'default', env: { ...repo.setup.env, ...senv }, command: repo.setup.cmd }), { timeoutSec: installTimeoutSec, onTimeout: kill(n) });
+      const r = await run(config.containerBin, containerArgs({ name: n, image: repo.image, arch: repo.arch, workDir, cacheDir, cpus, memory, network: 'default', env: { ...repo.setup.env, ...senv }, command: repo.setup.cmd }), { timeoutSec: installTimeoutSec, onTimeout: kill(n) });
       lines.push(`setup (network on): exit ${r.code}${r.timedOut ? ', TIMED OUT' : ''}, ${Math.round(r.ms / 1000)} s`);
       if (r.code !== 0 || r.timedOut) {
         lines.push('', scrubbed(tail(r.out, logTailBytes)), '', `Result: setup failed, so ${taskName} did not run.`);
@@ -412,7 +425,7 @@ async function sandboxRun({ config, repoName, taskName, arg, run, exec = execP }
     }
 
     const n = `${id}-${taskName}`.slice(0, 60);
-    const r = await run(config.containerBin, containerArgs({ name: n, image: repo.image, workDir, cacheDir, cpus, memory, network, env, command: task.cmd }), { timeoutSec: taskTimeoutSec, onTimeout: kill(n) });
+    const r = await run(config.containerBin, containerArgs({ name: n, image: repo.image, arch: repo.arch, workDir, cacheDir, cpus, memory, network, env, command: task.cmd }), { timeoutSec: taskTimeoutSec, onTimeout: kill(n) });
     const where = network === 'default' ? 'network on' : network === 'none' ? 'no network' : 'services network, no internet';
     lines.push(`${taskName} (${where}): exit ${r.code}${r.timedOut ? `, TIMED OUT after ${taskTimeoutSec} s` : ''}, ${Math.round(r.ms / 1000)} s`);
     const ok = r.code === 0 && !r.timedOut;

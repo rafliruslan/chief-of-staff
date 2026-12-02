@@ -302,3 +302,27 @@ test('setup: runs after install with network and its host value, scrubbed; a mis
   assert.match(r2.content[0].text, /setup needs LICENSE_TOKEN from this Mac, and it is not set\. Ask Rafli\./);
   await rm(root, { recursive: true, force: true });
 });
+
+test('arch: an amd64 repo runs every step under Rosetta, a bad arch is refused, repo limits override', async () => {
+  assert.throws(() => loadSandboxConfig(JSON.stringify({ ...BASE, repos: { s: { image: 'i', arch: 'mips', tasks: { t: 'x' } } } })), /arch must be one of/);
+  const c = loadSandboxConfig(JSON.stringify({ ...BASE, repos: { s: { image: 'i', arch: 'amd64', installRunsCode: true, limits: { taskTimeoutSec: 2400, logTailBytes: 1 }, tasks: { t: 'x' } } } }));
+  assert.equal(c.repos.s.arch, 'amd64');
+  assert.deepEqual(c.repos.s.limits, { taskTimeoutSec: 2400 }, 'only timeouts, memory and cpus can be set per repo');
+  const plain = containerArgs({ name: 'n', image: 'i', workDir: '/w', cacheDir: '/c', cpus: 2, memory: '1G', command: 'x' });
+  assert.ok(!plain.includes('--platform') && !plain.includes('--rosetta'));
+  assert.ok(plain.includes('GRADLE_USER_HOME=/cache/gradle') && plain.includes('ANDROID_HOME=/cache/android-sdk'));
+
+  const { root, config } = await makeTree();
+  Object.assign(config.repos.site, { arch: 'amd64', installRunsCode: true, limits: { taskTimeoutSec: 1234 } });
+  const seen = [];
+  const { run, calls } = fakeRun();
+  const r = await callTool('run', { repo: 'site', task: 'build' }, { config, run: async (bin, args, opts) => { seen.push(opts.timeoutSec); return run(bin, args, opts); } });
+  assert.ok(!r.isError, r.content[0].text);
+  for (const call of calls) {
+    const i = call.args.indexOf('--platform');
+    assert.deepEqual(call.args.slice(i, i + 3), ['--platform', 'linux/amd64', '--rosetta']);
+  }
+  assert.match(r.content[0].text, /runs the build's own scripts/);
+  assert.equal(seen[1], 1234, 'the repo task timeout is used');
+  await rm(root, { recursive: true, force: true });
+});

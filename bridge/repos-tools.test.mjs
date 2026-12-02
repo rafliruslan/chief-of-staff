@@ -415,6 +415,7 @@ test('the token never appears in any result', async () => {
 test('env files: exactly .env.example passes, every other .env name and .envrc do not', () => {
   for (const ok of ['.env.example', 'app/.env.example', 'env.js', 'docs/environment.md']) assert.equal(forbiddenHit(ok), null, ok);
   for (const bad of ['.env', '.env.local', '.env.example.local', '.env.examples', 'app/.env.prd', '.envrc', 'sub/.envrc']) assert.ok(forbiddenHit(bad), bad);
+  for (const bad of ['app/release.jks', 'AuthKey_ABC123.p8', 'Config/A1C_Dev.mobileprovision']) assert.match(forbiddenHit(bad), /key file/, bad);
 });
 
 test('moving a workflow file out of .github is refused, and nothing is committed', async () => {

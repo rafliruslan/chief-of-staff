@@ -1,5 +1,5 @@
 {
-  "_why": "For sandbox-mcp.mjs. Each repo gets a fixed menu of tasks the agent may run on its work tree in throwaway Linux VMs (apple/container). install runs with network and should switch lifecycle scripts off. A task is a command string (runs with no network), or an object: writeback copies changed files back into the work tree when it passes; arg takes one checked value as $ARG; network gives it internet; services start throwaway VMs on a private network with no internet; hostEnv passes a value from a KEY=value file on this Mac (scrubbed from logs). setup runs one named step after install, with network and its own hostEnv. preview serves a task's build output on 127.0.0.1 for the agent's browser. gitRoot is where repos-mcp keeps each repo's git dir (<gitRoot>/<repo>.git).",
+  "_why": "For sandbox-mcp.mjs. Each repo gets a fixed menu of tasks the agent may run on its work tree in throwaway Linux VMs (apple/container). install runs with network and should switch lifecycle scripts off. A task is a command string (runs with no network), or an object: writeback copies changed files back into the work tree when it passes; arg takes one checked value as $ARG; network gives it internet; services start throwaway VMs on a private network with no internet; hostEnv passes a value from a KEY=value file on this Mac (scrubbed from logs). setup runs one named step after install, with network and its own hostEnv. preview serves a task's build output on 127.0.0.1 for the agent's browser. gitRoot is where repos-mcp keeps each repo's git dir (<gitRoot>/<repo>.git). Per repo: arch (amd64 runs an x86 image under Rosetta), installRunsCode (says in the log that install runs the build's own scripts, as Gradle must), and limits (installTimeoutSec, taskTimeoutSec, memory, cpus).",
   "workRoot": "~/agent-workspace/repos",
   "gitRoot": "~/.config/agentic-browser/git",
   "cacheRoot": "~/.local/state/agent-sandbox-cache",
@@ -33,6 +33,19 @@
         "test-integration": { "cmd": "go test ./...", "services": ["postgres"] },
         "fmt": { "cmd": "gofmt -w .", "writeback": true },
         "add": { "cmd": "go get \"$ARG\" && go mod tidy", "network": true, "writeback": true, "arg": "Go module with @version" }
+      }
+    },
+    "insight-kotlin": {
+      "_why": "Android (Gradle, AGP). aapt2 ships only for x86 Linux, so arch amd64 runs it under Rosetta. install fetches the SDK into the cache once, then warms the Gradle build with network on; that runs the build's own scripts, so installRunsCode says so in the log. Tasks run --offline from the warmed cache. Emulator UI tests cannot run in the VM.",
+      "image": "docker.io/library/eclipse-temurin:17-jdk",
+      "arch": "amd64",
+      "installRunsCode": true,
+      "limits": {"installTimeoutSec": 3600, "taskTimeoutSec": 2400, "memory": "10G", "cpus": 6},
+      "install": "set -e; S=$ANDROID_HOME/cmdline-tools/latest; if [ ! -x $S/bin/sdkmanager ]; then mkdir -p /tmp/clt $ANDROID_HOME/cmdline-tools; cd /tmp/clt; curl -fsSL -o c.zip https://dl.google.com/android/repository/commandlinetools-linux-16111833_latest.zip; jar xf c.zip; rm -rf $S; mv cmdline-tools $S; chmod +x $S/bin/*; cd /work; fi; SDKV=$(sed -n 's/.*release(\\([0-9][0-9]*\\)).*/\\1/p' app/build.gradle.kts | head -1); if [ ! -d $ANDROID_HOME/platforms/android-$SDKV.0 ] && [ ! -d $ANDROID_HOME/platforms/android-$SDKV ]; then yes | $S/bin/sdkmanager --licenses >/dev/null 2>&1 || true; $S/bin/sdkmanager \"platforms;android-$SDKV.0\" \"build-tools;$SDKV.0.0\" platform-tools | tail -2; fi; chmod +x gradlew; ./gradlew --no-daemon --build-cache --continue assembleStagingDebug compileStagingDebugUnitTestKotlin lintStagingDebug >/tmp/warm.log 2>&1 || { echo 'warm-up had failures (they show again in the task):'; tail -15 /tmp/warm.log; }",
+      "tasks": {
+        "build": {"cmd": "./gradlew --no-daemon --offline --build-cache assembleStagingDebug", "note": "Staging debug APK (app/build/outputs/apk/staging/debug). x86 VM under Rosetta: the first run of the day can take 10 minutes."},
+        "test": {"cmd": "./gradlew --no-daemon --offline --build-cache testStagingDebugUnitTest", "note": "JVM unit tests (app/src/test). UI tests need the emulator and do not run here."},
+        "lint": {"cmd": "./gradlew --no-daemon --offline --build-cache lintStagingDebug", "note": "Android lint; report in app/build/reports."}
       }
     }
   }

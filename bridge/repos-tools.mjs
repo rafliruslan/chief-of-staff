@@ -35,7 +35,8 @@ const FORBIDDEN = [
   // Exactly `.env.example` holds no secrets and is normal to edit; `.env.example.local` is not it.
   [/(^|\/)\.env(?!\.example$)(\.[^/]*)?$/, 'an env file'],
   [/(^|\/)\.envrc$/, 'an env file'],
-  [/\.(pem|key|p12|pfx|keystore)$/i, 'a key file'],
+  // .jks: Android signing keys; .p8 and .mobileprovision: App Store Connect keys and iOS signing profiles.
+  [/\.(pem|key|p12|pfx|keystore|jks|p8|mobileprovision)$/i, 'a key file'],
   [/(^|\/)(id_rsa|id_ed25519|id_ecdsa|credentials|\.netrc|\.npmrc)/, 'a credential file'],
   [/(^|\/)node_modules\//, 'node_modules'],
 ];
