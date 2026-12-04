@@ -128,25 +128,33 @@ export function formatThread(messages, botUserId, skipTs, allowedUser, cap = MES
   return lines.join('\n');
 }
 
+/** Slack ts strings ("1795778885.244729") in time order, without float rounding. */
+const tsKey = (ts) => {
+  const [sec, frac = ''] = String(ts).split('.');
+  return `${sec.padStart(12, '0')}.${frac.padEnd(6, '0')}`;
+};
+
 /**
  * Every message in a thread, or the most recent `limit` of them.
  *
- * Slack returns a thread oldest first, so asking for 30 gives the FIRST 30 and
- * the recent conversation is the part that goes missing. That is backwards for
- * context: what was said in the last few minutes decides what she is being
- * asked, and the opening of a long thread rarely does.
+ * What the last few minutes said decides what she is being asked, so the tail
+ * matters and the opening of a long thread rarely does. The pages cannot be
+ * trusted for that: on 2026-12-04 a 234-reply DM thread came back as page one
+ * holding the parent and the NEWEST 200, then page two holding the oldest 34 (and
+ * the parent again). Keeping "the end of the last page" fed Hammock week-old
+ * messages as the recent conversation, and after every session reset it lost
+ * the thread. So every page is collected, de-duplicated by ts, sorted by time,
+ * and only then cut to the newest `limit`.
  *
- * So it pages forward and keeps a rolling tail. The parent is kept whatever
- * happens, because it is what the thread is ABOUT and dropping it leaves a
- * transcript that starts mid-argument.
+ * The parent is kept whatever happens, because it is what the thread is ABOUT
+ * and dropping it leaves a transcript that starts mid-argument.
  *
- * `maxPages` bounds the cost. A thread longer than that loses its middle, not
- * its end, which is the right thing to lose.
+ * `maxPages` bounds the cost of a huge thread.
  */
 export async function recentReplies(client, { channel, threadTs, limit = THREAD_LIMIT, maxPages = 10 }) {
   let cursor;
-  let parent = null;
-  let tail = [];
+  let first = null;
+  const byTs = new Map();
 
   for (let page = 0; page < maxPages; page++) {
     const res = await client.conversations.replies({
@@ -156,17 +164,20 @@ export async function recentReplies(client, { channel, threadTs, limit = THREAD_
       ...(cursor ? { cursor } : {}),
     });
     const batch = res?.messages || [];
-    if (parent === null && batch.length) parent = batch[0];
-    tail.push(...batch);
-    if (tail.length > limit) tail = tail.slice(-limit);
+    if (first === null && batch.length) first = batch[0];
+    for (const m of batch) if (m && m.ts != null) byTs.set(String(m.ts), m);
 
     cursor = res?.response_metadata?.next_cursor;
     if (!res?.has_more || !cursor) break;
   }
 
+  const all = [...byTs.values()].sort((a, b) => (tsKey(a.ts) < tsKey(b.ts) ? -1 : tsKey(a.ts) > tsKey(b.ts) ? 1 : 0));
+  const parent = byTs.get(String(threadTs)) || first;
+  const tail = all.slice(-limit);
+
   // The parent survives the trim, and is not duplicated when it is already in
   // the tail (a short thread, where nothing was dropped at all).
-  if (parent && !tail.some((m) => m && m.ts === parent.ts)) {
+  if (parent && !tail.some((m) => m.ts === parent.ts)) {
     return [parent, ...tail.slice(1)];
   }
   return tail;

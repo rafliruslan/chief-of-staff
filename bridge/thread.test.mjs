@@ -160,6 +160,26 @@ test('paging stops at maxPages rather than walking a huge thread forever', async
   assert.equal(slack.calls.length, 3);
 });
 
+test('pages out of time order: the newest messages still come last (Slack, 2026-12-04)', async () => {
+  // Seen live: a 234-reply thread paged as [parent + newest 200], then [parent + oldest 34].
+  const ts = (i) => `1795778885.${String(244729 + i).padStart(6, '0')}`;
+  const all = Array.from({ length: 235 }, (_, i) => ({ ts: ts(i), text: `m${i}` }));
+  const pages = [[all[0], ...all.slice(35)], [all[0], ...all.slice(1, 35)]];
+  const calls = [];
+  const slack = {
+    conversations: {
+      async replies({ cursor }) {
+        const i = cursor ? Number(cursor) : 0;
+        calls.push(i);
+        return { messages: pages[i], has_more: i === 0, response_metadata: i === 0 ? { next_cursor: '1' } : {} };
+      },
+    },
+  };
+  const got = await recentReplies(slack, { channel: 'D', threadTs: ts(0), limit: 5 });
+  assert.deepEqual(got.map((m) => m.text), ['m0', 'm231', 'm232', 'm233', 'm234']);
+  assert.equal(calls.length, 2);
+});
+
 test('one page is one call: the common case costs nothing extra', async () => {
   const slack = fakeSlack(msgs(10));
   await recentReplies(slack, { channel: 'C', threadTs: '0' });
