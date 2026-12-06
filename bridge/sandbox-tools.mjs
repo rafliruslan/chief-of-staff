@@ -29,6 +29,14 @@
  *
  * Each `container run` is its own lightweight VM: no host folders but the copy and the
  * package cache, no host env, no tokens, except a value a task names in hostEnv.
+ *
+ * shell (only when sandbox.json sets "shell": true) runs the agent's OWN command, for
+ * debugging and trying things the fixed tasks do not cover. It gets the same copy and
+ * the repo's install, then `sh -c <command>` with no network. Stricter than a task:
+ * no setup step and no hostEnv (so no secrets reach it), no services, nothing written
+ * back, and its own APFS clone of the package cache, deleted after the run, so a
+ * command cannot plant anything in the shared cache that a later networked install
+ * would run.
  */
 import { spawn as nodeSpawn, execFile } from 'node:child_process';
 import { cp, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises';
@@ -47,6 +55,7 @@ const MAX_WRITEBACK_FILES = 500;
 const ARCHES = ['amd64', 'arm64'];
 const MAX_FILE = 10 * 1024 * 1024;
 const PREVIEW_MINUTES = 20;
+const MAX_COMMAND = 4000;
 
 /** Cache folders inside the VM, set through env. One host folder backs them all. */
 export const CACHE_ENV = {
@@ -114,9 +123,10 @@ export function loadSandboxConfig(text) {
     };
   }
   const limits = { cpus: 4, memory: '6G', installTimeoutSec: 600, taskTimeoutSec: 900, logTailBytes: 6000, serviceReadySec: 90, ...(c.limits || {}) };
+  if (c.shell != null && typeof c.shell !== 'boolean') throw new Error('sandbox.json: shell must be true or false');
   return {
     workRoot: expand(c.workRoot), cacheRoot: expand(c.cacheRoot), gitRoot: c.gitRoot ? expand(c.gitRoot) : null,
-    containerBin: c.containerBin || '/usr/local/bin/container', limits, services, repos,
+    containerBin: c.containerBin || '/usr/local/bin/container', limits, services, repos, shell: c.shell === true,
   };
 }
 
@@ -151,6 +161,26 @@ export function toolsFor(config) {
       additionalProperties: false,
     },
   }];
+  if (config.shell) {
+    tools.push({
+      name: 'shell',
+      description:
+        'Run your own shell command (sh -c) on a copy of your work tree for a repo, in a throwaway Linux VM, and get the exit code and the end of the output. ' +
+        'Use it to debug and try things the run tasks do not cover: run one test file, print a version, grep build output, run a script. ' +
+        'The repo\'s dependencies are installed first, then your command runs with NO network and no secrets. ' +
+        'Nothing comes back: files it changes stay in the VM and are deleted, so edit your work tree with your file tools and check with run. ' +
+        `Repos: ${Object.keys(config.repos).join(', ')}.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          repo: { type: 'string', enum: Object.keys(config.repos) },
+          command: { type: 'string', description: `The command for sh -c, run in /work (the copy of your work tree). At most ${MAX_COMMAND} characters.` },
+        },
+        required: ['repo', 'command'],
+        additionalProperties: false,
+      },
+    });
+  }
   if (previewable.length) {
     tools.push({
       name: 'preview',
@@ -318,9 +348,11 @@ const execP = (bin, args, timeoutSec) => runProc(bin, args, { timeoutSec });
  * One sandbox run. Returns { lines, ok, workDir, cleanup } where cleanup deletes the copy;
  * `keep` leaves the copy for the caller (preview) to read before it cleans up.
  */
-async function sandboxRun({ config, repoName, taskName, arg, run, exec = execP }) {
+async function sandboxRun({ config, repoName, taskName, arg, run, exec = execP, command = null }) {
   const repo = config.repos[repoName];
-  const task = repo.tasks[taskName];
+  // An own command (shell): no setup, no hostEnv, no services, no write-back, own cache.
+  const own = command != null;
+  const task = own ? normalizeTask({ cmd: command }) : repo.tasks[taskName];
   const lines = [];
   const src = join(config.workRoot, repoName);
   let srcReal;
@@ -333,14 +365,16 @@ async function sandboxRun({ config, repoName, taskName, arg, run, exec = execP }
   } catch {
     return { error: `No work tree for ${repoName} yet. Start a branch with the repos tools first.` };
   }
-  if (task.arg) {
+  if (own) {
+    if (!String(command).trim() || command.length > MAX_COMMAND || command.includes('\0')) return { error: `command must be 1 to ${MAX_COMMAND} characters.` };
+  } else if (task.arg) {
     if (!arg || !ARG_RE.test(arg) || arg.includes('..')) return { error: `${taskName} needs arg (${task.arg}): letters, digits and @/._~^:=<>*+- only, no "..".` };
   } else if (arg) return { error: `${taskName} takes no arg.` };
 
   const id = `sbx-${repoName.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 24)}-${randomBytes(3).toString('hex')}`;
   const tmp = await mkdtemp('/private/tmp/agent-sandbox-');
   const workDir = join(tmp, 'work');
-  const cacheDir = config.cacheRoot;
+  let cacheDir = config.cacheRoot;
   const { cpus, memory, installTimeoutSec, taskTimeoutSec, logTailBytes } = { ...config.limits, ...(repo.limits || {}) };
   const kill = (n) => () => { execFile(config.containerBin, ['kill', n], () => execFile(config.containerBin, ['rm', n], () => {})); };
   const secrets = [];
@@ -350,11 +384,19 @@ async function sandboxRun({ config, repoName, taskName, arg, run, exec = execP }
   const cleanup = async () => {
     for (const s of services) await exec(config.containerBin, ['rm', '-f', s], 30).catch(() => {});
     if (net) await exec(config.containerBin, ['network', 'delete', net], 30).catch(() => {});
+    // Go marks its module cache read-only, so a cloned cache needs write access back first.
+    if (own) await exec('chmod', ['-R', 'u+w', tmp], 300).catch(() => {});
     await rm(tmp, { recursive: true, force: true }).catch(() => {});
   };
   try {
     await mkdir(workDir, { recursive: true });
-    await mkdir(cacheDir, { recursive: true });
+    await mkdir(config.cacheRoot, { recursive: true });
+    if (own) {
+      // APFS clone: about 30 s for 6 GB and almost no disk, since unchanged blocks are shared.
+      cacheDir = join(tmp, 'cache');
+      const c = await exec('cp', ['-cR', config.cacheRoot, cacheDir], 600);
+      if (c.code !== 0) throw new Error(`could not copy the package cache: ${tail(c.out, 300)}`);
+    }
     let gitDir = null;
     if (config.gitRoot) {
       const g = join(config.gitRoot, `${repoName}.git`);
@@ -388,7 +430,7 @@ async function sandboxRun({ config, repoName, taskName, arg, run, exec = execP }
       return out;
     };
 
-    if (repo.setup) {
+    if (repo.setup && !own) {
       // One named step after install, such as a licensed package's own download script.
       // Network on, its host values in, never the agent's task.
       const senv = await hostValues(repo.setup.hostEnv, 'setup');
@@ -426,6 +468,11 @@ async function sandboxRun({ config, repoName, taskName, arg, run, exec = execP }
 
     const n = `${id}-${taskName}`.slice(0, 60);
     const r = await run(config.containerBin, containerArgs({ name: n, image: repo.image, arch: repo.arch, workDir, cacheDir, cpus, memory, network, env, command: task.cmd }), { timeoutSec: taskTimeoutSec, onTimeout: kill(n) });
+    if (own) {
+      const okOwn = r.code === 0 && !r.timedOut;
+      lines.push(`shell (no network): exit ${r.code}${r.timedOut ? `, TIMED OUT after ${taskTimeoutSec} s` : ''}, ${Math.round(r.ms / 1000)} s`, '', tail(r.out, logTailBytes), '', 'Nothing was written back: the copy is deleted now.');
+      return { lines, ok: okOwn, workDir, cleanup };
+    }
     const where = network === 'default' ? 'network on' : network === 'none' ? 'no network' : 'services network, no internet';
     lines.push(`${taskName} (${where}): exit ${r.code}${r.timedOut ? `, TIMED OUT after ${taskTimeoutSec} s` : ''}, ${Math.round(r.ms / 1000)} s`);
     const ok = r.code === 0 && !r.timedOut;
@@ -512,6 +559,16 @@ export async function callTool(name, args, ctx) {
     if (!repo) return fail(`No sandbox for ${args.repo}. Repos: ${Object.keys(config.repos).join(', ')}.`);
     if (!repo.tasks[args.task]) return fail(`No task ${args.task} for ${args.repo}. Tasks: ${Object.keys(repo.tasks).join(', ')}.`);
     const r = await sandboxRun({ config, repoName: args.repo, taskName: args.task, arg: args.arg, run, exec });
+    if (r.error) return fail(r.error);
+    await r.cleanup();
+    return text(r.lines.join('\n'));
+  }
+
+  if (name === 'shell') {
+    if (!config.shell) return fail('shell is not enabled.');
+    if (!config.repos[args.repo]) return fail(`No sandbox for ${args.repo}. Repos: ${Object.keys(config.repos).join(', ')}.`);
+    if (typeof args.command !== 'string') return fail('command must be a string.');
+    const r = await sandboxRun({ config, repoName: args.repo, taskName: 'shell', run, exec, command: args.command });
     if (r.error) return fail(r.error);
     await r.cleanup();
     return text(r.lines.join('\n'));

@@ -326,3 +326,47 @@ test('arch: an amd64 repo runs every step under Rosetta, a bad arch is refused, 
   assert.equal(seen[1], 1234, 'the repo task timeout is used');
   await rm(root, { recursive: true, force: true });
 });
+
+test('shell: off unless enabled; runs the own command with no network, own cache copy, no setup, no secrets, nothing back', async () => {
+  assert.throws(() => loadSandboxConfig(JSON.stringify({ ...BASE, shell: 'yes' })), /shell must be true or false/);
+  const { root, tree, config: c } = await makeTree({ 'src/a.js': 'original' });
+  assert.equal(c.shell, false);
+  assert.ok(!toolsFor(c).some((t) => t.name === 'shell'), 'not offered by default');
+  assert.match((await callTool('shell', { repo: 'site', command: 'ls' }, { config: c, run: fakeRun().run })).content[0].text, /not enabled/);
+
+  const config = { ...structuredClone(c), shell: true };
+  await writeFile(join(root, 'lic.env'), 'LICENSE_TOKEN=lic-123456\n');
+  config.repos.site.setup = { cmd: 'node setup.js', network: true, writeback: false, arg: null, services: [], env: {}, hostEnv: { LICENSE_TOKEN: { file: join(root, 'lic.env') } }, note: '' };
+  const tool = toolsFor(config).find((t) => t.name === 'shell');
+  assert.ok(tool && tool.inputSchema.required.includes('command'));
+
+  const execs = [];
+  const exec = async (bin, args) => {
+    execs.push([bin, ...args]);
+    if (bin === 'cp') await mkdir(args.at(-1), { recursive: true });
+    return { code: 0, out: '' };
+  };
+  const { run, calls } = fakeRun({ edit: async (work) => writeFile(join(work, 'src/a.js'), 'changed in vm') });
+  const r = await callTool('shell', { repo: 'site', command: 'node -e "console.log(1)" && echo done' }, { config, run, exec });
+  assert.ok(!r.isError, r.content[0].text);
+  assert.equal(calls.length, 2, 'install then the command: no setup step');
+  const [install, own] = calls.map((x) => x.args);
+  assert.ok(!install.includes('--network'), 'install keeps its network');
+  assert.deepEqual(own.slice(own.indexOf('--network'), own.indexOf('--network') + 2), ['--network', 'none']);
+  assert.equal(own.at(-1), 'node -e "console.log(1)" && echo done');
+  assert.ok(!own.some((a) => a.includes('lic-123456')), 'no secret reaches it');
+  const cacheMount = (args) => args[args.indexOf('-v', args.indexOf('-v') + 1) + 1].split(':')[0];
+  assert.notEqual(cacheMount(own), config.cacheRoot, 'never the shared cache');
+  assert.equal(cacheMount(install), cacheMount(own), 'install fills the same private copy');
+  const cp = execs.find((e) => e[0] === 'cp');
+  assert.deepEqual(cp.slice(0, 3), ['cp', '-cR', config.cacheRoot]);
+  assert.ok(execs.some((e) => e[0] === 'chmod'), 'the copy is made writable so it can be deleted');
+  assert.equal(await readFile(join(tree, 'src/a.js'), 'utf8'), 'original', 'nothing written back');
+  assert.match(r.content[0].text, /shell \(no network\): exit 0[\s\S]*Nothing was written back/);
+
+  for (const command of ['', '   ', 'x'.repeat(4001)]) {
+    assert.equal((await callTool('shell', { repo: 'site', command }, { config, run, exec })).isError, true);
+  }
+  assert.equal((await callTool('shell', { repo: 'nope', command: 'ls' }, { config, run, exec })).isError, true);
+  await rm(root, { recursive: true, force: true });
+});
