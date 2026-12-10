@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildArgs, runAgent, contextTokensOf } from './runner.mjs';
+import { buildArgs, runAgent, contextTokensOf, alertAuthFailure, AUTH_FAILURE_TEXT } from './runner.mjs';
 
 const base = { prompt: 'hi', sessionId: 'abc', isNew: true };
 
@@ -173,4 +173,45 @@ test('contextTokensOf is null when the stream has no usage', () => {
   assert.equal(contextTokensOf([]), null);
   assert.equal(contextTokensOf(undefined), null);
   assert.equal(contextTokensOf([{ type: 'assistant', message: {} }, { type: 'result' }]), null);
+});
+
+test('a sign-in failure gets a plain message and one alert; a failed task that mentions a login does not', async () => {
+  const alerts = [];
+  const onAuthFailure = (d) => alerts.push(d);
+  const auth = await runAgent({
+    ...base, onAuthFailure,
+    spawnFn: fakeSpawn([line({ type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key · Please run /login', session_id: 'abc' })], 1),
+  });
+  assert.equal(auth.ok, false);
+  assert.equal(auth.authFailure, true);
+  assert.equal(auth.text, AUTH_FAILURE_TEXT);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(alerts, ['Invalid API key · Please run /login']);
+
+  // The CLI dying before any result line counts too.
+  const early = await runAgent({ ...base, onAuthFailure, spawnFn: fakeSpawn(['OAuth token has expired. Please obtain a new token.\n'], 1) });
+  assert.equal(early.authFailure, true);
+
+  // A successful run that talks about a website's login is left alone.
+  const fine = await runAgent({ ...base, onAuthFailure, spawnFn: fakeSpawn([line({ ...RESULT, result: 'Shopify said: please run /login again' })]) });
+  assert.equal(fine.ok, true);
+  assert.equal(fine.authFailure, undefined);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(alerts.length, 2);
+});
+
+test('the sign-in alert DMs the operator at most once every two hours', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'auth-alert-'));
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(join(dir, 'env'), 'SLACK_BOT_TOKEN=xoxb-test\nALLOWED_USER=UOP\n');
+  const sent = [];
+  const fetchFn = async (url, init) => { sent.push({ url, body: JSON.parse(init.body), auth: init.headers.authorization }); return { ok: true }; };
+  const opts = { envPath: join(dir, 'env'), stampPath: join(dir, 'state', 'auth-alert.json'), fetchFn };
+  assert.equal(await alertAuthFailure('Not logged in', { ...opts, now: 1_000_000 }), true);
+  assert.equal(await alertAuthFailure('Not logged in', { ...opts, now: 1_000_000 + 60 * 60 * 1000 }), false, 'an hour later: quiet');
+  assert.equal(await alertAuthFailure('Not logged in', { ...opts, now: 1_000_000 + 3 * 60 * 60 * 1000 }), true, 'three hours later: again');
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].body.channel, 'UOP');
+  assert.match(sent[0].body.text, /login .*stopped working[\s\S]*Not logged in/);
+  assert.equal(sent[0].auth, 'Bearer xoxb-test');
 });

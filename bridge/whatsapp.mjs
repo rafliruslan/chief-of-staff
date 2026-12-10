@@ -1168,9 +1168,10 @@ const AGENT_TIMEOUT_MS = 10 * 60 * 1000;
 const log = (...a) => console.log(new Date().toISOString(), '[wa]', ...a);
 
 /** Run a script in Aside and return the one JSON object it printed. */
-export function runRepl(account, code, { timeoutMs = 150_000, bin = 'aside', spawnFn = spawn } = {}) {
+export function runRepl(account, code, { timeoutMs = 150_000, bin = 'aside', spawnFn = spawn, title = 'WhatsApp check' } = {}) {
   return new Promise((resolve) => {
-    const child = spawnFn(bin, ['repl', '--account', account, code], { stdio: ['ignore', 'pipe', 'pipe'] });
+    // --agent and --title label the run in Aside, so it shows who is using the browser and why.
+    const child = spawnFn(bin, ['repl', '--agent', 'tara-whatsapp', '--title', title, '--account', account, code], { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
@@ -1240,7 +1241,7 @@ async function notifyOperator(config, env, text) {
 /** Is a WhatsApp tab already open in the profile? Then someone is using it. */
 async function waTabOpen(account) {
   const probe = `const tabs = await listBrowserTabs(); console.log(${JSON.stringify(SENTINEL)} + JSON.stringify({ state: 'ok', n: tabs.filter((t) => /web\\.whatsapp\\.com/.test(t.url || '')).length }));`;
-  const r = await runRepl(account, probe, { timeoutMs: 60_000 });
+  const r = await runRepl(account, probe, { timeoutMs: 60_000, title: 'WhatsApp: is a tab open' });
   return r.state === 'ok' ? r.n > 0 : false;
 }
 
@@ -1314,12 +1315,12 @@ export async function deliverReply({ reply, title, chatId, config, since = Date.
     else files.push(v);
   }
   const told = boss ? `${boss} has been told.` : 'The team has been told.';
-  const say = async (line) => run(config.account, sendJs(title, toWhatsApp(line), config.selfName, { chatId }));
+  const say = async (line) => run(config.account, sendJs(title, toWhatsApp(line), config.selfName, { chatId }), { title: 'WhatsApp: send reply' });
 
   const body = rejects.length ? `${text}${text ? '\n\n' : ''}Sorry, I could not attach ${rejects.length > 1 ? 'some files' : 'a file'}. ${told}` : text;
   const chunks = toWhatsApp(body);
   let sent = { state: 'skipped' };
-  if (chunks.length) sent = await run(config.account, sendJs(title, chunks, config.selfName, { chatId }));
+  if (chunks.length) sent = await run(config.account, sendJs(title, chunks, config.selfName, { chatId }), { title: 'WhatsApp: send reply' });
   const textOk = !chunks.length || (sent.state === 'ok' && sent.sent === sent.of && !sent.problem);
 
   const result = { sent: 0, of: files.length, problems: [] };
@@ -1439,7 +1440,7 @@ export async function tick({ force = {} } = {}) {
 
     if (await waTabOpen(config.account)) return log('a WhatsApp tab is already open in the profile, skipping this tick');
 
-    const scan = await runRepl(config.account, SCAN_JS);
+    const scan = await runRepl(config.account, SCAN_JS, { title: 'WhatsApp: scan chats' });
     if (scan.state !== 'ok') {
       log('scan:', scan.state, scan.error ?? '');
       if (scan.state === 'qr' && !state.qrNotified) {
@@ -1499,7 +1500,7 @@ async function fetchMedia({ read, messages, request, c, title, config, who }) {
     let broke = '';
     for (let i = 0; i < picked.fetch.length && !broke; i += MEDIA_BATCH) {
       const batch = picked.fetch.slice(i, i + MEDIA_BATCH);
-      const got = await runRepl(config.account, mediaJs(title, batch.map((x) => ({ id: x.id, type: x.type, size: x.size }))), { timeoutMs: 300_000 });
+      const got = await runRepl(config.account, mediaJs(title, batch.map((x) => ({ id: x.id, type: x.type, size: x.size }))), { timeoutMs: 300_000, title: 'WhatsApp: fetch media' });
       if (got.state !== 'ok' || got.header !== title || got.chatId !== read.chatId) {
         broke = got.state !== 'ok' ? got.state : 'the chat changed';
         log(`"${title}": files not fetched from #${i + 1} on: ${broke} ${got.error ?? ''}`);
@@ -1530,7 +1531,7 @@ async function handle({ c, config, state, env, late = new Set(), depth = 0 }) {
     state.chats[title] = { ...state.chats[title], sig, at: new Date().toISOString(), ...extra };
   };
 
-  const read = await runRepl(config.account, readJs(title, { self: config.selfName }));
+  const read = await runRepl(config.account, readJs(title, { self: config.selfName }), { title: 'WhatsApp: read a chat' });
   if (read.state !== 'ok') return log(`read "${title}":`, read.state, read.error ?? '');
   if (read.header !== title) {
     log(`read "${title}": header was "${read.header}", skipping`);
@@ -1603,7 +1604,7 @@ async function handle({ c, config, state, env, late = new Set(), depth = 0 }) {
   const reactAs = async (state_) => {
     if (!config.reactions || !target.id) return;
     const { emoji, query } = REACTIONS[state_];
-    const r = await runRepl(config.account, reactJs(title, target.id, emoji, query));
+    const r = await runRepl(config.account, reactJs(title, target.id, emoji, query), { title: 'WhatsApp: react' });
     if (r.state !== 'ok' || !r.reacted) log(`"${title}": reaction ${emoji} not set:`, r.state, r.problem ?? r.error ?? '');
   };
 
@@ -1611,7 +1612,7 @@ async function handle({ c, config, state, env, late = new Set(), depth = 0 }) {
   // has no badge, and the reply now sits under it. Look again, once or twice.
   const recheck = async () => {
     if (depth >= 2) return;
-    const again = await runRepl(config.account, readJs(title, { self: config.selfName }));
+    const again = await runRepl(config.account, readJs(title, { self: config.selfName }), { title: 'WhatsApp: read a chat' });
     if (again.state !== 'ok' || again.header !== title) return log(`"${title}": recheck failed:`, again.state);
     const fresh = lateArrivals(messages, parseMessages(again.messages), config.selfName);
     if (!fresh.size) return;

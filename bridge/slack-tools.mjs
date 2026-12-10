@@ -16,7 +16,7 @@
  * testable without Slack. slack-mcp.mjs does the wiring.
  */
 import { chmod, lstat, mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, join, sep } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { TOOL_MESSAGE_CAP, formatThread, recentReplies } from './thread.mjs';
 import { toSlackText } from './text.mjs';
 import { buildBlocks } from './blocks.mjs';
@@ -166,6 +166,15 @@ export async function browserArtifactsDir(dir, sessionsDir) {
   if (!sessionsDir || typeof dir !== 'string' || !dir) return null;
   try {
     const base = await realpath(sessionsDir);
+    // A session's artifacts folder that does not exist yet is made here: asking the agent
+    // to mkdir it first failed often enough to be worth doing. Only that exact folder,
+    // directly inside a real session folder, is ever created.
+    if (basename(dir) === 'artifacts' && !(await lstat(dir).then(() => true, () => false))) {
+      const parent = await realpath(dirname(dir));
+      const rel = parent.startsWith(base + sep) ? parent.slice(base.length + 1).split(sep) : [];
+      if (rel.length !== 1 || !BROWSER_SESSION.test(rel[0])) return null;
+      await mkdir(join(parent, 'artifacts'));
+    }
     const real = await realpath(dir);
     const parts = real.startsWith(base + sep) ? real.slice(base.length + 1).split(sep) : [];
     if (parts.length !== 2 || !BROWSER_SESSION.test(parts[0]) || parts[1] !== 'artifacts') return null;
@@ -273,7 +282,7 @@ export function slackError(err) {
 }
 
 const str = { type: 'string' };
-const channel = { type: 'string', description: 'Channel id, e.g. C0123ABCD. The bridge gave you this one.' };
+const channel = { type: 'string', description: 'Channel id, e.g. C0123ABCD (the bridge gave you this one), or a DM id. history and thread also take a person\'s user id (U...) and read your DM with them.' };
 const ts = (what) => ({ type: 'string', description: `The ${what} ts, e.g. 1789010956.663119.` });
 
 export const TOOLS = [
@@ -371,6 +380,9 @@ export const TOOLS = [
 const text = (s) => ({ content: [{ type: 'text', text: s }] });
 const fail = (s) => ({ content: [{ type: 'text', text: s }], isError: true });
 
+/** The fields each tool cannot do without, from its inputSchema, checked before Slack sees the call. */
+const REQUIRED = Object.fromEntries(TOOLS.map((t) => [t.name, t.inputSchema?.required || []]));
+
 /**
  * Run one tool.
  *
@@ -387,6 +399,20 @@ const fail = (s) => ({ content: [{ type: 'text', text: s }], isError: true });
 export async function callTool(name, args = {}, ctx) {
   const { client, botUserId, allowedUser, uploadRoots = [], browserSessions = null, browserSince = null, browserArtifacts = null, token, downloadRoot = DEFAULT_DOWNLOAD_ROOT, fetchFn = fetch, unzipSandbox = true, fence = null, env = process.env, opsMembers = new Set() } = ctx;
   try {
+    // Missing fields reached Slack as "invalid_arguments", which told the agent nothing:
+    // 46 of Tara's calls in a week. Name what is missing instead.
+    if (name === 'thread' && args.thread_ts == null && args.ts != null) args = { ...args, thread_ts: args.ts };
+    const missing = (REQUIRED[name] || []).filter((f) => !String(args[f] ?? '').trim());
+    if (missing.length) {
+      const given = Object.keys(args);
+      return fail(`${name} needs ${missing.join(' and ')}${given.length ? ` (you passed ${given.join(', ')})` : ', and it was called with no arguments'}. Call it again with ${missing.join(' and ')} filled in.`);
+    }
+    // A person's user id (U...) for a DM: Slack only reads a DM by its D... id, so open it.
+    if ((name === 'history' || name === 'thread') && /^[UW][A-Z0-9]{6,}$/.test(String(args.channel))) {
+      const res = await client.conversations.open({ users: args.channel });
+      if (!res?.channel?.id) return fail(`Could not open a DM with ${args.channel}.`);
+      args = { ...args, channel: res.channel.id };
+    }
     switch (name) {
       case 'thread': {
         const messages = await recentReplies(client, {

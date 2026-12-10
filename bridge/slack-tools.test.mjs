@@ -631,3 +631,42 @@ test('on a teammate turn, a browser file saved before the run began is not sent'
   assert.equal(yes.isError, undefined, yes.content[0].text);
   assert.equal(client.calls.length, 1);
 });
+
+test('missing fields are named before Slack sees the call; thread takes ts; a user id opens the DM', async () => {
+  const client = fakeClient();
+  client.conversations.open = async (args) => { client.calls.push({ method: 'conversations.open', args }); return { channel: { id: 'D0DM12345' } }; };
+  const empty = await callTool('history', {}, ctx(client));
+  assert.equal(empty.isError, true);
+  assert.match(empty.content[0].text, /history needs channel, and it was called with no arguments/);
+  const half = await callTool('thread', { channel: 'C1' }, ctx(client));
+  assert.match(half.content[0].text, /thread needs thread_ts \(you passed channel\)/);
+  assert.equal(client.calls.length, 0, 'nothing reached Slack');
+
+  const viaTs = await callTool('thread', { channel: 'C1', ts: '1796610749.025179' }, ctx(client));
+  assert.equal(viaTs.isError, undefined, viaTs.content[0].text);
+  assert.equal(client.calls.find((c) => c.method === 'conversations.replies').args.ts, '1796610749.025179');
+
+  const dm = await callTool('history', { channel: 'U08GZ0APDKL', limit: 5 }, ctx(client));
+  assert.equal(dm.isError, undefined, dm.content[0].text);
+  assert.deepEqual(client.calls.find((c) => c.method === 'conversations.open').args, { users: 'U08GZ0APDKL' });
+  assert.equal(client.calls.find((c) => c.method === 'conversations.history').args.channel, 'D0DM12345');
+});
+
+test('to_browser makes a session\'s missing artifacts folder, and only that folder', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dl-'));
+  const sessions = await mkdtemp(join(tmpdir(), 'sessions-'));
+  await mkdir(join(sessions, '2026-12-10_XyZ789'));
+  const art = join(sessions, '2026-12-10_XyZ789', 'artifacts');
+  const client = withFile({ id: 'F0ABC12345', name: 'pack.png', mimetype: 'image/png', size: 4, url_private_download: FILE_URL });
+  const fetchFn = fakeFetch({ body: 'PNG!', headers: { 'content-type': 'image/png' } });
+  const r = await callTool('file', { file: 'F0ABC12345', to_browser: art }, ctx(client, { token: TOKEN, downloadRoot: root, fetchFn, browserArtifacts: sessions }));
+  assert.equal(r.isError, undefined, r.content[0].text);
+  assert.equal(await readFile(join(art, 'pack.png'), 'utf8'), 'PNG!');
+  // Not a session folder, or not named artifacts: refused, and nothing is created.
+  for (const bad of [join(sessions, 'not-a-session', 'artifacts'), join(sessions, '2026-12-10_XyZ789', 'other'), join(root, 'artifacts')]) {
+    if (bad.includes('not-a-session')) await mkdir(join(sessions, 'not-a-session'));
+    const no = await callTool('file', { file: 'F0ABC12345', to_browser: bad }, ctx(client, { token: TOKEN, downloadRoot: root, fetchFn, browserArtifacts: sessions }));
+    assert.equal(no.isError, true, bad);
+    assert.equal(await lstat(bad).then(() => true, () => false), false, `${bad} not created`);
+  }
+});

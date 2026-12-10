@@ -25,6 +25,9 @@
 
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { createMirror, splitLines, resultOf } from './mirror.mjs';
 import { appendRun, indexPathFor } from './runs-index.mjs';
 import { fileURLToPath } from 'node:url';
@@ -201,8 +204,10 @@ export function runAgent({
   spawnFn = spawn,
   onSpawn = null,
   transcriptPath = null,
+  onAuthFailure = alertAuthFailure,
 } = {}) {
-  return new Promise((resolve) => {
+  return new Promise((done) => {
+    const resolve = (r) => done(markAuthFailure(r, onAuthFailure));
     const args = buildArgs({ prompt, sessionId, isNew, model, effort, permissionMode, mcpConfig, allowedTools, deniedTools });
 
     const child = spawnFn(bin, args, {
@@ -354,4 +359,62 @@ export function runAgent({
       });
     });
   });
+}
+
+/**
+ * What the CLI says when it cannot sign in to Claude, as opposed to a failed task.
+ * Since Claude Code 2.1.340 a run stops when a Team or Enterprise login expires, and
+ * every agent on this Mac (replies, routines, WhatsApp) would then fail at once.
+ */
+export const AUTH_FAILURE =
+  /please run \/login|oauth token (?:has )?expired|authentication_error|invalid api key|not logged in|(?:login|credentials?|session) (?:has |have )?expired|refresh token/i;
+
+export const AUTH_FAILURE_TEXT =
+  "I can't reach Claude right now: the Claude Code login on this Mac has expired or was signed out. " +
+  'Rafli has been told. Please try again once he has signed in again.';
+
+/**
+ * A failed run whose error is a sign-in problem: a plain message for whoever asked, and
+ * one alert to the operator. Only the run's own result text is checked, never what the
+ * agent read or wrote, so a web page about a login cannot trigger it.
+ */
+export function markAuthFailure(r, onAuthFailure) {
+  if (!r || r.ok || r.timedOut || !AUTH_FAILURE.test(String(r.text || '').slice(0, 1000))) return r;
+  Promise.resolve()
+    .then(() => onAuthFailure?.(String(r.text).slice(0, 300)))
+    .catch((err) => console.error(`[runner] auth alert failed: ${err.message}`));
+  return { ...r, text: AUTH_FAILURE_TEXT, authFailure: true };
+}
+
+const ALERT_EVERY_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * DM the operator (ALLOWED_USER) as this agent's bot, at most once every two hours per
+ * agent. The token comes from the agent's env file and goes only to slack.com.
+ */
+export async function alertAuthFailure(detail, {
+  envPath = process.env.AGENT_ENV_PATH || join(homedir(), '.config', 'agentic-browser', 'env'),
+  stampPath = join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'agentic-browser', 'auth-alert.json'),
+  now = Date.now(),
+  fetchFn = fetch,
+} = {}) {
+  const last = await readFile(stampPath, 'utf8').then((t) => Number(JSON.parse(t).at) || -Infinity, () => -Infinity);
+  if (now - last < ALERT_EVERY_MS) return false;
+  const env = Object.fromEntries(
+    (await readFile(envPath, 'utf8')).split('\n')
+      .map((l) => l.trim()).filter((l) => l && !l.startsWith('#') && l.includes('='))
+      .map((l) => [l.slice(0, l.indexOf('=')).trim(), l.slice(l.indexOf('=') + 1).trim()]),
+  );
+  if (!env.SLACK_BOT_TOKEN || !env.ALLOWED_USER) return false;
+  await mkdir(dirname(stampPath), { recursive: true });
+  await writeFile(stampPath, JSON.stringify({ at: now }));
+  const res = await fetchFn('https://slack.com/api/chat.postMessage', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json; charset=utf-8', authorization: `Bearer ${env.SLACK_BOT_TOKEN}` },
+    body: JSON.stringify({
+      channel: env.ALLOWED_USER,
+      text: `⚠️ My Claude Code login on the Mac Studio stopped working, so I can't run any task until it is fixed. Sign in again (run \`claude\` and \`/login\` there). The CLI said: ${detail.replace(/\s+/g, ' ')}`,
+    }),
+  });
+  return res.ok;
 }

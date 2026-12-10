@@ -91,7 +91,7 @@ function probeDeps(meta, text, now) {
       const account = i >= 0 ? args[i + 1] : 'u0';
       const { execFile } = await import('node:child_process');
       return new Promise((resolve) => {
-        execFile('aside', ['repl', '--account', account, code], { timeout: 120_000 }, (err, stdout) => resolve(String(stdout || '')));
+        execFile('aside', ['repl', '--agent', 'routines', '--title', `Routine probe: ${String(meta.name || 'routine').slice(0, 60)}`, '--account', account, code], { timeout: 120_000 }, (err, stdout) => resolve(String(stdout || '')));
       });
     },
     waConfig: { groups: list(meta.probe_groups), tags: list(meta.probe_tags) },
@@ -408,7 +408,7 @@ async function main() {
         if (!probe) {
           console.warn(`[routines] ${name}: bad probe "${meta.probe}", running anyway`);
         } else {
-          const res = await runProbe(probe, probeDeps(meta, raw, now));
+          const res = await runProbe(probe, probeDeps({ ...meta, name }, raw, now));
           const d = decide(res, state[name]?.probe, now.getTime(), Number(meta.probe_retry) || DEFAULT_RETRY_MIN);
           if (!d.run) continue;
           if (d.reason.includes('anyway')) console.warn(`[routines] ${name}: ${d.reason}`);
