@@ -23,6 +23,7 @@ import { homedir } from 'node:os';
 import { WebClient } from '@slack/web-api';
 import { PERSONA } from './persona.mjs';
 import { runAgent } from './runner.mjs';
+import { runTitle } from './aside-label-hook.mjs';
 import { sessionIdFor } from './sessions.mjs';
 import { transcriptPathFor } from './mirror.mjs';
 import { allowedTools, deniedBrowserTools } from './browser.mjs';
@@ -118,6 +119,7 @@ async function main() {
     if (isNew) await writeState({ ...st, created: true });
     const prompt = (isNew ? PERSONA : '') + `He said, by voice: "${text}"\n\n---\n\n${VOICE_NOTE}`;
     const result = await runAgent({
+      runTitle: runTitle('Voice', prompt),
       prompt,
       sessionId,
       isNew,

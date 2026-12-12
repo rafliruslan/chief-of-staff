@@ -153,7 +153,13 @@ action in a logged-in browser.
 wakes every five minutes, reads the chat list in WhatsApp Web, and answers the
 few chats named in its config. Not every minute: each wake is a full page load,
 and at that rate WhatsApp started answering 429 to the code its attach screen
-needs, so no file could be sent. Four rules, each against a real failure:
+needs, so no file could be sent. With `keepTab: true` in its config it loads
+WhatsApp only once: it keeps one tab open in the profile (opened by `aside exec`,
+since a tab a REPL script opens closes with the script, and no script can close
+it either), attaches to it on every call, and closes the open chat after each
+one, so new messages still raise an unread badge. A tick then takes about 2s
+instead of 7s. Any other WhatsApp tab in the profile still means a person is
+using it, and the tick skips. Four rules, each against a real failure:
 
 - **Allowlist only.** A chat not in the config is never opened, read or marked
   read. The default `mode: "dry"` opens nothing and logs what it would do.

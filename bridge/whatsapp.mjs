@@ -89,6 +89,9 @@ export function parseConfig(raw = {}) {
     reactions: raw.reactions !== false,
     notify: raw.notify === 'errors' || raw.notify === 'none' ? raw.notify : 'all',
     notifyChannel: String(raw.notifyChannel || ''),
+    // Reuse one WhatsApp tab kept open in the profile instead of loading WhatsApp Web
+    // on every call (each full load counts against WhatsApp's rate limit).
+    keepTab: raw.keepTab === true,
     people,
     groups,
   };
@@ -625,26 +628,62 @@ const MEDIA_FN = `(r, idx) => {
   return null;
 }`;
 
-/** Opens WhatsApp Web and sets `state` to ok, busy, qr or timeout. */
+/**
+ * Opens WhatsApp Web and sets `state` to ok, busy, qr or timeout.
+ *
+ * `WA_TAB` (set by runRepl) names a tab kept open in the profile. When that tab
+ * is there the script attaches to it instead of loading WhatsApp again; a tab a
+ * script opens itself closes when the script ends. Escape closes whatever the
+ * last run left open (a chat, a PDF viewer). A kept tab that shows "Use here"
+ * takes the session back (the caller has checked no other WhatsApp tab is open),
+ * and one that never gets ready is reloaded once.
+ */
 const OPEN_JS = `
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const page = await openTab('https://web.whatsapp.com/');
-let state = 'loading';
-const deadline = Date.now() + 60000;
-while (Date.now() < deadline) {
-  state = await page.evaluate(() => {
-    if (document.querySelector('#pane-side [role="row"]')) return 'ok';
-    const t = document.body ? document.body.innerText : '';
-    if (/use here/i.test(t) && /another window/i.test(t)) return 'busy';
-    if (document.querySelector('canvas[aria-label*="QR" i], [data-ref]')) return 'qr';
-    return 'loading';
-  });
-  if (state !== 'loading') break;
-  await sleep(1000);
+const WA_KEPT = WA_TAB ? (await listBrowserTabs()).some((t) => t.targetId === WA_TAB) : false;
+const page = WA_KEPT ? await attachBrowserTab(WA_TAB) : await openTab('https://web.whatsapp.com/');
+if (WA_KEPT) { await page.keyboard.press('Escape'); await page.keyboard.press('Escape'); }
+const waState = () => page.evaluate(() => {
+  if (document.querySelector('#pane-side [role="row"]')) return 'ok';
+  const t = document.body ? document.body.innerText : '';
+  if (/use here/i.test(t) && /another window/i.test(t)) return 'busy';
+  if (document.querySelector('canvas[aria-label*="QR" i], [data-ref]')) return 'qr';
+  return 'loading';
+});
+const waWait = async () => {
+  let s = 'loading';
+  const deadline = Date.now() + 60000;
+  while (Date.now() < deadline) {
+    s = await waState();
+    if (s !== 'loading') return s;
+    await sleep(1000);
+  }
+  return 'timeout';
+};
+let state = await waWait();
+if (WA_KEPT && state === 'busy') {
+  await page.getByRole('button', { name: /use here/i }).click().catch(() => {});
+  state = await waWait();
 }
-if (state === 'loading') state = 'timeout';
+if (WA_KEPT && state === 'timeout') {
+  await page.reload().catch(() => {});
+  state = await waWait();
+}
 const out = (o) => console.log(${JSON.stringify(SENTINEL)} + JSON.stringify(o));
 `;
+
+/**
+ * Run after every script. In a kept tab an open chat would stay open until the
+ * next run, and WhatsApp may mark new messages in it as read: no unread badge,
+ * so the scan would never pick them up. Escape closes it.
+ */
+const LEAVE_JS = `
+if (typeof WA_KEPT !== 'undefined' && WA_KEPT) {
+  try { await page.keyboard.press('Escape'); await page.keyboard.press('Escape'); } catch {}
+}`;
+
+/** The id of the kept tab this tick uses, or '' to open WhatsApp afresh each time. */
+let keptTab = '';
 
 export const SCAN_JS = `${OPEN_JS}
 if (state !== 'ok') { out({ state }); } else {
@@ -1168,10 +1207,11 @@ const AGENT_TIMEOUT_MS = 10 * 60 * 1000;
 const log = (...a) => console.log(new Date().toISOString(), '[wa]', ...a);
 
 /** Run a script in Aside and return the one JSON object it printed. */
-export function runRepl(account, code, { timeoutMs = 150_000, bin = 'aside', spawnFn = spawn, title = 'WhatsApp check' } = {}) {
+export function runRepl(account, code, { timeoutMs = 150_000, bin = 'aside', spawnFn = spawn, title = 'WhatsApp check', tab = keptTab } = {}) {
   return new Promise((resolve) => {
+    const script = `const WA_TAB = ${JSON.stringify(tab || '')};\n${code}\n${LEAVE_JS}`;
     // --agent and --title label the run in Aside, so it shows who is using the browser and why.
-    const child = spawnFn(bin, ['repl', '--agent', 'tara-whatsapp', '--title', title, '--account', account, code], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawnFn(bin, ['repl', '--agent', 'tara-whatsapp', '--title', title, '--account', account, script], { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
@@ -1238,11 +1278,45 @@ async function notifyOperator(config, env, text) {
   }
 }
 
-/** Is a WhatsApp tab already open in the profile? Then someone is using it. */
-async function waTabOpen(account) {
-  const probe = `const tabs = await listBrowserTabs(); console.log(${JSON.stringify(SENTINEL)} + JSON.stringify({ state: 'ok', n: tabs.filter((t) => /web\\.whatsapp\\.com/.test(t.url || '')).length }));`;
-  const r = await runRepl(account, probe, { timeoutMs: 60_000, title: 'WhatsApp: is a tab open' });
-  return r.state === 'ok' ? r.n > 0 : false;
+/** The ids of the WhatsApp tabs open in the profile, or null when Aside could not say. */
+async function waTabIds(account) {
+  const probe = `const tabs = await listBrowserTabs(); console.log(${JSON.stringify(SENTINEL)} + JSON.stringify({ state: 'ok', ids: tabs.filter((t) => /web\\.whatsapp\\.com/.test(t.url || '')).map((t) => t.targetId) }));`;
+  const r = await runRepl(account, probe, { timeoutMs: 60_000, title: 'WhatsApp: is a tab open', tab: '' });
+  return r.state === 'ok' && Array.isArray(r.ids) ? r.ids : null;
+}
+
+/**
+ * Which tab this tick works in. A WhatsApp tab other than the kept one means
+ * someone is using WhatsApp in the profile: `skip`. With keepTab on and no kept
+ * tab, one is opened as an ordinary browser tab (a tab a REPL script opens
+ * closes when the script ends, so it has to come from `aside exec`), and its id
+ * is remembered in the state. Opening runs an Aside agent, so it is tried at
+ * most once per `mayOpen` window; until then the tick opens WhatsApp the old way.
+ * With keepTab off, a kept tab still open is used until someone closes it (no
+ * script can close it), so it is never mistaken for a person's tab.
+ * Pure apart from `open`, which returns the ids after opening.
+ */
+export async function pickTab({ ids, kept = '', keepTab = false, mayOpen = true, open }) {
+  if (!ids) return { tab: '' };
+  const others = ids.filter((id) => id !== kept);
+  const has = Boolean(kept) && ids.includes(kept);
+  if (others.length) return { skip: true, tab: '' };
+  if (has) return { tab: kept };
+  if (!keepTab || !mayOpen) return { tab: '', forget: Boolean(kept) };
+  const after = (await open()) || [];
+  const fresh = after.filter((id) => id !== kept);
+  return fresh.length === 1 ? { tab: fresh[0], remember: fresh[0], tried: true } : { tab: '', forget: Boolean(kept), tried: true };
+}
+
+/** Open WhatsApp Web as an ordinary tab in the profile, which stays open, and return the tab ids after. */
+async function openKeptTab(account) {
+  await new Promise((resolve) => {
+    const child = spawn('aside', ['exec', '--agent', 'tara-whatsapp', '--title', 'WhatsApp: keep a tab open', '--account', account, '--timeout', '2m', 'https://web.whatsapp.com/'], { stdio: 'ignore' });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 150_000);
+    child.on('error', () => { clearTimeout(timer); resolve(); });
+    child.on('close', () => { clearTimeout(timer); resolve(); });
+  });
+  return waTabIds(account);
 }
 
 /** The browser's sessions folder, from the env file or the account id (`u3` -> ~/.aside/u/3/sessions). */
@@ -1402,6 +1476,7 @@ export async function runAgentTurn({ prompt, who, dm = false }) {
   const spawnFn = (bin, args, opts) => spawn(bin, args, { ...opts, env: { ...opts.env, ...env } });
   const note = isTeam ? roles.roleNote(TEAM, `wa:${who.label}`, 'WhatsApp') : '';
   return runAgent({
+    runTitle: `WhatsApp: ${who.name || who.label || 'chat'}`,
     prompt: `${PERSONA}${note ? `${note}\n\n` : ''}${prompt}`,
     sessionId,
     isNew: true,
@@ -1438,7 +1513,24 @@ export async function tick({ force = {} } = {}) {
     state.runs ??= [];
     const env = await loadEnv();
 
-    if (await waTabOpen(config.account)) return log('a WhatsApp tab is already open in the profile, skipping this tick');
+    const picked = await pickTab({
+      ids: await waTabIds(config.account),
+      kept: state.waTab || '',
+      keepTab: config.keepTab,
+      mayOpen: Date.now() - (Date.parse(state.waTabTriedAt || '') || 0) > 60 * 60_000,
+      open: () => openKeptTab(config.account),
+    });
+    if (picked.skip) return log('a WhatsApp tab is already open in the profile, skipping this tick (if it is the kept tab and the state lost its id, close it)');
+    if (picked.tried) state.waTabTriedAt = new Date().toISOString();
+    if (picked.remember) {
+      state.waTab = picked.remember;
+      log('opened a WhatsApp tab to keep');
+    } else if (picked.tried) {
+      log('could not open a WhatsApp tab to keep; trying again in an hour');
+    }
+    if (picked.forget) delete state.waTab;
+    if (picked.tried || picked.forget) await writeJson(STATE_PATH, state);
+    keptTab = picked.tab;
 
     const scan = await runRepl(config.account, SCAN_JS, { title: 'WhatsApp: scan chats' });
     if (scan.state !== 'ok') {

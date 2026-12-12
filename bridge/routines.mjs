@@ -33,6 +33,7 @@ import { join, dirname, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { runAgent } from './runner.mjs';
+import { runTitle } from './aside-label-hook.mjs';
 import { transcriptPathFor } from './mirror.mjs';
 import { allowedTools, deniedBrowserTools, resolveMcpConfig } from './browser.mjs';
 import { healBrowser } from './browser-health.mjs';
@@ -450,6 +451,7 @@ async function main() {
     const mcpConfig = (await resolveMcpConfig(MCP_CONFIG)).path;
     const grant = await routineGrant(mcpConfig);
     const result = await runAgent({
+      runTitle: runTitle(`Routine ${name}`),
       prompt: buildPrompt(name, probeNote[name] ? `> Runner probe, before this run: ${probeNote[name]}.\n\n${body}` : body, meta),
       sessionId,
       isNew: true,

@@ -5,7 +5,7 @@ import {
   unansweredTail, isGenuineDm, provenSender, unprovenAsks, qualifying, isFresh, tailHash, underBudget, toWhatsApp,
   buildPrompt, runRepl, SCAN_JS, readJs, sendJs, reactJs, candidateFor, REACTIONS, OPERATOR, TEAM, isNoReply,
   composerSteps, normComposer, extractAttachments, attachmentKind, vetAttachment, serveFiles, sendFilesJs, deliverReply, sessionsDirFor, turnEnvFor,
-  MAX_ATTACHMENTS, lateArrivals, withLate, parseMedia, pickMedia, mediaLines, mediaJs, saveMedia, MAX_MEDIA, MAX_MEDIA_BYTES, MAX_MEDIA_TOTAL_BYTES, MEDIA_BATCH,
+  MAX_ATTACHMENTS, pickTab, lateArrivals, withLate, parseMedia, pickMedia, mediaLines, mediaJs, saveMedia, MAX_MEDIA, MAX_MEDIA_BYTES, MAX_MEDIA_TOTAL_BYTES, MEDIA_BATCH,
 } from './whatsapp.mjs';
 import { EventEmitter } from 'node:events';
 import vm from 'node:vm';
@@ -935,4 +935,50 @@ test('the files of one ask are held to a total size, newest first', () => {
   assert.ok(fetch.reduce((n, x) => n + x.size, 0) <= MAX_MEDIA_TOTAL_BYTES);
   assert.deepEqual(named.map((x) => [x.idx, x.why]), [[1, 'too much'], [2, 'too much']]);
   assert.match(mediaLines({ named: named.slice(0, 1), from: 'Dana' })[0], /together, so this one was not fetched/);
+});
+
+test('pickTab: a WhatsApp tab that is not the kept one means someone is using it', async () => {
+  const open = async () => assert.fail('must not open');
+  assert.deepEqual(await pickTab({ ids: ['h1'], kept: '', keepTab: true, open }), { skip: true, tab: '' });
+  assert.deepEqual(await pickTab({ ids: ['k1', 'h1'], kept: 'k1', keepTab: true, open }), { skip: true, tab: '' });
+});
+
+test('pickTab: reuses the kept tab, even with keepTab off, since no script can close it', async () => {
+  const open = async () => assert.fail('must not open');
+  assert.deepEqual(await pickTab({ ids: ['k1'], kept: 'k1', keepTab: true, open }), { tab: 'k1' });
+  assert.deepEqual(await pickTab({ ids: ['k1'], kept: 'k1', keepTab: false, open }), { tab: 'k1' });
+});
+
+test('pickTab: keepTab off or Aside silent opens WhatsApp the old way', async () => {
+  const open = async () => assert.fail('must not open');
+  assert.deepEqual(await pickTab({ ids: [], kept: '', keepTab: false, open }), { tab: '', forget: false });
+  assert.deepEqual(await pickTab({ ids: [], kept: 'gone', keepTab: false, open }), { tab: '', forget: true });
+  assert.deepEqual(await pickTab({ ids: null, kept: 'k1', keepTab: true, open }), { tab: '' });
+});
+
+test('pickTab: opens a kept tab when none is open, at most once per window', async () => {
+  let opened = 0;
+  const open = async () => { opened++; return ['n1']; };
+  assert.deepEqual(await pickTab({ ids: [], kept: 'gone', keepTab: true, open }), { tab: 'n1', remember: 'n1', tried: true });
+  assert.deepEqual(await pickTab({ ids: [], kept: '', keepTab: true, mayOpen: false, open }), { tab: '', forget: false });
+  assert.equal(opened, 1);
+  const none = async () => [];
+  assert.deepEqual(await pickTab({ ids: [], kept: '', keepTab: true, open: none }), { tab: '', forget: false, tried: true });
+  const two = async () => ['n1', 'n2'];
+  assert.deepEqual(await pickTab({ ids: [], kept: '', keepTab: true, open: two }), { tab: '', forget: false, tried: true });
+});
+
+test('runRepl names the kept tab and closes the chat after the script', async () => {
+  let script = '';
+  const spawnFn = (bin, args) => { script = args[args.length - 1]; return fakeSpawn('@@WA@@{"state":"ok"}')(); };
+  await runRepl('u3', 'BODY', { spawnFn, tab: 't-1' });
+  assert.match(script, /^const WA_TAB = "t-1";\nBODY\n/);
+  assert.match(script, /WA_KEPT[\s\S]*Escape/);
+  await runRepl('u3', 'BODY', { spawnFn });
+  assert.match(script, /^const WA_TAB = "";/);
+});
+
+test('scripts attach to the kept tab when it is open and load WhatsApp otherwise', () => {
+  assert.match(SCAN_JS, /WA_KEPT \? await attachBrowserTab\(WA_TAB\) : await openTab\('https:\/\/web\.whatsapp\.com\/'\)/);
+  assert.match(SCAN_JS, /use here/i);
 });

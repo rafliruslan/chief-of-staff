@@ -25,6 +25,7 @@ import { parseMention, formatResult } from './text.mjs';
 import { buildBlocks } from './blocks.mjs';
 import { spawn } from 'node:child_process';
 import { runAgent, DEFAULT_TIMEOUT_MS } from './runner.mjs';
+import { runTitle } from './aside-label-hook.mjs';
 import { asTrustedBot, channelKind, createRoles, gateUserFor, opsPrivate, parseList, requesterEnv, roleNote, TEAM, TEAM_DENIED_TOOLS, WORKFLOW_NOTE } from './roles.mjs';
 import { transcriptPathFor } from './mirror.mjs';
 import { readIdentity, identityNote } from './identity.mjs';
@@ -565,6 +566,7 @@ async function main() {
         const isNew = !existing;
 
         const task = composeTask(prompt, threadContext);
+        const slackTitle = runTitle(flat ? 'Slack DM' : 'Slack thread', prompt);
         // Who she is browsing as, before what she is being asked. An empty
         // string when unknown, so nothing is claimed that is not known.
         const note = [roleNote(role, event.user), identityNote(IDENTITY), (flat ? dmLocationNote({ channel }) : locationNote({ channel, threadTs })), late ? lateNote(event.ts, late === true ? undefined : late) : '', rotated ? ROTATED_NOTE : '', REPLY_NOTE]
@@ -608,6 +610,7 @@ async function main() {
         }
 
         let result = await runAgent({
+          runTitle: slackTitle,
           prompt: full,
           sessionId,
           isNew,
@@ -628,6 +631,7 @@ async function main() {
           console.log(`[agent] ${sessionId} already exists; resuming instead`);
           await sessions.set(sessionKey, sessionId);
           result = await runAgent({
+            runTitle: slackTitle,
             prompt: task + '\n\n---\n\n' + note,
             sessionId,
             isNew: false,
@@ -650,6 +654,7 @@ async function main() {
           await sessions.forget(sessionKey);
           const freshId = await sessions.idFor(sessionKey);
           result = await runAgent({
+            runTitle: slackTitle,
             prompt: PERSONA + task + '\n\n---\n\n' + note,
             sessionId: freshId,
             isNew: true,
@@ -779,6 +784,7 @@ async function main() {
         spawn(bin, args, { ...opts, env: { ...opts.env, ...requesterEnv(role, actor) } });
       const attempt = (id, fresh, prompt) =>
         runAgent({
+          runTitle: runTitle('Linear', hint),
           prompt,
           sessionId: id,
           isNew: fresh,

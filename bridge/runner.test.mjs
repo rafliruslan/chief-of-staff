@@ -215,3 +215,26 @@ test('the sign-in alert DMs the operator at most once every two hours', async ()
   assert.match(sent[0].body.text, /login .*stopped working[\s\S]*Not logged in/);
   assert.equal(sent[0].auth, 'Bearer xoxb-test');
 });
+
+test('every run labels its Aside calls, ahead of any extra agent hooks', () => {
+  const args = buildArgs({ prompt: 'p', sessionId: 's', isNew: true });
+  const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+  const pre = settings.hooks.PreToolUse;
+  assert.equal(pre[0].matcher, 'mcp__aside__(repl|exec)');
+  assert.match(pre[0].hooks[0].command, /aside-label-hook\.mjs"$/);
+});
+
+test('runTitle reaches the run as AGENT_RUN_TITLE, and no title leaves the env as it was', async () => {
+  const seen = [];
+  const spawnFn = (bin, args, opts) => {
+    seen.push(opts.env);
+    const c = new EventEmitter();
+    c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {};
+    setImmediate(() => c.emit('close', 0));
+    return c;
+  };
+  await runAgent({ prompt: 'p', sessionId: 's', isNew: true, spawnFn, runTitle: 'Slack DM: hi' });
+  await runAgent({ prompt: 'p', sessionId: 's', isNew: true, spawnFn });
+  assert.equal(seen[0].AGENT_RUN_TITLE, 'Slack DM: hi');
+  assert.equal(seen[1], process.env);
+});

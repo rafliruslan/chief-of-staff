@@ -53,6 +53,8 @@ export function contextTokensOf(objects) {
 
 /** The hook that fences outside content. See fence.mjs. */
 const FENCE_HOOK = fileURLToPath(new URL('./fence-hook.mjs', import.meta.url));
+/** The hook that labels Aside calls with the agent and the run. See aside-label-hook.mjs. */
+const LABEL_HOOK = fileURLToPath(new URL('./aside-label-hook.mjs', import.meta.url));
 
 /**
  * A turn that outruns this is killed. Browser work is genuinely slow.
@@ -173,7 +175,14 @@ export function buildArgs({ prompt, sessionId, isNew, model, effort, permissionM
   const extra = process.env.AGENT_EXTRA_SETTINGS
     ? JSON.parse(readFileSync(process.env.AGENT_EXTRA_SETTINGS, 'utf8'))
     : null;
-  args.push('--settings', JSON.stringify(fenceSettings(FENCE_HOOK, process.execPath, extra)));
+  const settings = fenceSettings(FENCE_HOOK, process.execPath, extra);
+  // Label every Aside call, so Aside shows which agent is browsing and for what.
+  // It only fills empty label fields and decides nothing, so guards still rule.
+  settings.hooks.PreToolUse = [
+    { matcher: 'mcp__aside__(repl|exec)', hooks: [{ type: 'command', command: `${JSON.stringify(process.execPath)} ${JSON.stringify(LABEL_HOOK)}` }] },
+    ...(settings.hooks.PreToolUse || []),
+  ];
+  args.push('--settings', JSON.stringify(settings));
 
   return args;
 }
@@ -205,6 +214,7 @@ export function runAgent({
   onSpawn = null,
   transcriptPath = null,
   onAuthFailure = alertAuthFailure,
+  runTitle = '',
 } = {}) {
   return new Promise((done) => {
     const resolve = (r) => done(markAuthFailure(r, onAuthFailure));
@@ -214,7 +224,8 @@ export function runAgent({
       cwd,
       // F4. Do not change this to 'pipe'. It silently breaks every run.
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: process.env,
+      // AGENT_RUN_TITLE reaches the Aside label hook: what this run is for.
+      env: runTitle ? { ...process.env, AGENT_RUN_TITLE: runTitle } : process.env,
     });
 
     // Handed out so a caller can stop this run. The child was previously
