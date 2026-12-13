@@ -16,9 +16,17 @@
 <dict>
     <key>Label</key>
     <string>com.agentic-browser.bridge</string>
+    <!--
+      node is the nodejs.org build in ~/.local/opt/node, not brew's. It links
+      only macOS libraries, so a brew upgrade can neither delete it nor break it
+      by bumping one of its libraries, and its Developer ID keeps privacy grants
+      across upgrades. Upgrade it with agent-node-upgrade; brew's node is for the
+      terminal. It goes first on PATH too, so anything the bridge spawns as
+      `node` gets the same binary.
+    -->
     <key>ProgramArguments</key>
     <array>
-        <string>/opt/homebrew/bin/node</string>
+        <string>/Users/USERNAME/.local/opt/node/bin/node</string>
         <string>/Users/USERNAME/.local/share/agentic-browser/bridge/index.mjs</string>
     </array>
     <key>WorkingDirectory</key>
@@ -32,7 +40,7 @@
           out makes every run fail with ENOENT on `claude` and nothing else.
         -->
         <key>PATH</key>
-        <string>/Users/USERNAME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <string>/Users/USERNAME/.local/opt/node/bin:/Users/USERNAME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
         <key>NODE_ENV</key>
         <string>production</string>
         <key>AGENT_PERSONA_PATH</key>

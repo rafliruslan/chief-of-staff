@@ -197,13 +197,17 @@ export function prepareStore(store, { machine, state, log = console.log }) {
 }
 
 function installTimer(config, script) {
-  const node = spawnSync('sh', ['-c', 'command -v node'], { encoding: 'utf8' }).stdout.trim() || process.execPath;
+  // Prefer the nodejs.org build the A1C jobs share (upgraded by agent-node-upgrade,
+  // untouched by brew). Otherwise the node on PATH, which on a Mac is brew's.
+  const standalone = join(homedir(), '.local', 'opt', 'node', 'bin', 'node');
+  const node = (existsSync(standalone) && standalone)
+    || spawnSync('sh', ['-c', 'command -v node'], { encoding: 'utf8' }).stdout.trim() || process.execPath;
   if (platform() === 'darwin') {
     const plist = join(homedir(), 'Library', 'LaunchAgents', 'com.agent-sync.plist');
     writeFileSync(plist, launchdPlist({
       node, script, intervalMinutes: config.intervalMinutes,
       logPath: join(homedir(), 'Library', 'Logs', 'agent-sync.log'),
-      path: `${dirname(node)}:/usr/local/bin:/usr/bin:/bin`,
+      path: [...new Set([dirname(node), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'])].join(':'),
     }));
     const uid = process.getuid();
     spawnSync('launchctl', ['bootout', `gui/${uid}/com.agent-sync`], { stdio: 'ignore' });

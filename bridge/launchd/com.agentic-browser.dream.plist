@@ -8,9 +8,10 @@
 <dict>
     <key>Label</key>
     <string>com.agentic-browser.dream</string>
+    <!-- Same node as the bridge plist; the reason is there. -->
     <key>ProgramArguments</key>
     <array>
-        <string>/opt/homebrew/bin/node</string>
+        <string>/Users/USERNAME/.local/opt/node/bin/node</string>
         <string>/Users/USERNAME/.local/share/agentic-browser/bridge/dream.mjs</string>
     </array>
     <key>WorkingDirectory</key>
@@ -18,7 +19,7 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/Users/USERNAME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <string>/Users/USERNAME/.local/opt/node/bin:/Users/USERNAME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
         <key>AGENT_HISTORY_DB</key>
         <string>/Users/USERNAME/Library/Application Support/Aside/Default/History</string>
     </dict>

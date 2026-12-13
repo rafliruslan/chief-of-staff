@@ -13,6 +13,11 @@
  * the new one resolves /opt/homebrew/bin/node to the binary that exists now. A
  * turn in flight at that moment was already failing, and the bridge reports
  * orphaned placeholders on startup.
+ *
+ * Since 2026-12-12 the jobs run the nodejs.org build in ~/.local/opt/node, which
+ * brew never touches. agent-node-upgrade swaps that folder and sends SIGHUP, so
+ * the path stays valid and this watch should no longer fire. It stays as a guard
+ * for a plist that still points at brew's node.
  */
 import { existsSync } from 'node:fs';
 
