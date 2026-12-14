@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseGate, sectionItems, checkGate, parseDown, stripDown, trackHealth, parseLog, logLine, appendLog } from './routine-health.mjs';
+import { parseGate, sectionItems, checkGate, parseDown, stripDown, trackHealth, parseLog, logLine, appendLog, reportPost, REPORT_MAX } from './routine-health.mjs';
 
 const HOT = (body) => `# Check\n\n## Hot list\n\nFormat: \`<key> | <window> | <what>\`. Empty means stop.\n\n${body}\n\n**Write-up structure:**\n- a | b | c\n\n## Log\n`;
 
@@ -119,4 +119,25 @@ test('a date the run wrote itself is dropped, since the runner adds one', () => 
   assert.equal(parseLog('[log: 2026-11-15 09:00 QUIET. Gmail read]'), 'QUIET. Gmail read');
   assert.equal(parseLog('[log: **2026-11-15**: POSTED]'), 'POSTED');
   assert.equal(parseLog('[log: 3 orders added]'), '3 orders added');
+});
+
+test('report_to: the runner posts the report without its log and down lines', () => {
+  const meta = { report_to: 'C0123456789' };
+  assert.deepEqual(reportPost(meta, { name: 'bpom', ok: true, text: 'Nothing moved.\n[log: quiet]\n[down: gmail]' }), { channel: 'C0123456789', text: 'Nothing moved.' });
+  assert.equal(reportPost(meta, { name: 'bpom', ok: true, text: '[log: quiet]' }), null);
+  assert.equal(reportPost(meta, { name: 'bpom', ok: true, text: 'x'.repeat(REPORT_MAX + 50) }).text.length, REPORT_MAX);
+});
+
+test('report_to: a failed run posts one line instead of going missing', () => {
+  const post = reportPost({ report_to: 'C0123456789' }, { name: 'bpom', ok: false, text: 'timed out after 15m\nstack' });
+  assert.equal(post.text, 'Routine `bpom` failed this run, so there is no report. timed out after 15m');
+});
+
+test('report_to: no channel, or not a channel id, posts nothing', () => {
+  assert.equal(reportPost({}, { name: 'bpom', ok: true, text: 'Nothing moved.' }), null);
+  assert.equal(reportPost({ report_to: '#control' }, { name: 'bpom', ok: true, text: 'Nothing moved.' }), null);
+});
+
+test('report_to: Markdown bold becomes Slack bold', () => {
+  assert.equal(reportPost({ report_to: 'C0123456789' }, { name: 'bpom', ok: true, text: '**Still blocked**\n- OPS-1' }).text, '*Still blocked*\n• OPS-1');
 });

@@ -26,6 +26,8 @@
  * after another `alert_after` runs, which is a reminder, not noise.
  */
 
+import { toSlackText } from './text.mjs';
+
 export const DEFAULT_ALERT_AFTER = 3;
 
 /** `file#Heading` from frontmatter, or null. */
@@ -92,6 +94,29 @@ export function parseDown(text) {
 /** The report without its `[down: ...]` and `[log: ...]` lines, for the job log. */
 export function stripDown(text) {
   return String(text || '').replace(/^\s*\[(?:down|log):[^\]\n]*\]\s*$/gim, '').trimEnd();
+}
+
+/**
+ * REPORT_TO. A notify-only run is told to send nothing, so a routine whose file
+ * said "post the report to Slack" never did: from mid-November the BPOM reports
+ * reached only the job log. With `report_to: <channel id>` in the frontmatter
+ * the runner posts the finished report itself, as the bot, in Slack's own markup,
+ * and the run keeps no way to post. A failed run posts one line, so a scheduled
+ * report never just goes missing. Returns null when there is nothing to post or
+ * no valid channel.
+ */
+export const REPORT_MAX = 3900;
+
+export function reportPost(meta, { name, ok, text }) {
+  const channel = String(meta?.report_to || '').trim();
+  if (!/^[CDGU][A-Z0-9]{8,}$/.test(channel)) return null;
+  if (ok) {
+    const body = toSlackText(stripDown(text)).trim();
+    if (!body) return null;
+    return { channel, text: body.length > REPORT_MAX ? `${body.slice(0, REPORT_MAX - 1)}…` : body };
+  }
+  const why = String(text || '').trim().split('\n')[0].slice(0, 200);
+  return { channel, text: `Routine \`${name}\` failed this run, so there is no report.${why ? ` ${why}` : ''}` };
 }
 
 /**

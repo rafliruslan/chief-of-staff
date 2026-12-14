@@ -37,7 +37,7 @@ import { runTitle } from './aside-label-hook.mjs';
 import { transcriptPathFor } from './mirror.mjs';
 import { allowedTools, deniedBrowserTools, resolveMcpConfig } from './browser.mjs';
 import { healBrowser } from './browser-health.mjs';
-import { checkGate, parseDown, stripDown, trackHealth, parseLog, logLine, appendLog } from './routine-health.mjs';
+import { checkGate, parseDown, stripDown, trackHealth, parseLog, logLine, appendLog, reportPost } from './routine-health.mjs';
 import { parseProbe, runProbe, decide, DEFAULT_RETRY_MIN } from './probes.mjs';
 
 const WORKSPACE =
@@ -56,18 +56,29 @@ const ENV_PATH = process.env.AGENT_ENV_PATH || join(homedir(), '.config', 'agent
  * this reports. The token is read here and goes only to slack.com.
  */
 async function alertOperator(text) {
+  const sent = await postAsBot((env) => env.ALLOWED_USER, text, 'alert');
+  if (sent) console.log(`[routines] alerted: ${text}`);
+}
+
+/**
+ * Post as the bot from the runner. `to` picks the channel from the env file
+ * (the operator's DM) or names it outright (a routine's `report_to`).
+ */
+async function postAsBot(to, text, what) {
   try {
     const { parseEnv } = await import('./slack-tools.mjs');
     const env = parseEnv(await readFile(ENV_PATH, 'utf8'));
-    if (!env.SLACK_BOT_TOKEN || !env.ALLOWED_USER) {
-      console.warn('[routines] alert not sent: SLACK_BOT_TOKEN or ALLOWED_USER missing');
-      return;
+    const channel = typeof to === 'function' ? to(env) : to;
+    if (!env.SLACK_BOT_TOKEN || !channel) {
+      console.warn(`[routines] ${what} not sent: SLACK_BOT_TOKEN or the channel missing`);
+      return false;
     }
     const { default: bolt } = await import('@slack/bolt');
-    await new bolt.webApi.WebClient(env.SLACK_BOT_TOKEN).chat.postMessage({ channel: env.ALLOWED_USER, text });
-    console.log(`[routines] alerted: ${text}`);
+    await new bolt.webApi.WebClient(env.SLACK_BOT_TOKEN).chat.postMessage({ channel, text });
+    return true;
   } catch (err) {
-    console.warn(`[routines] alert not sent (${err.message}): ${text}`);
+    console.warn(`[routines] ${what} not sent (${err.message}): ${text.slice(0, 200)}`);
+    return false;
   }
 }
 
@@ -345,6 +356,13 @@ function buildPrompt(name, body, meta) {
     '   same from run to run, such as `gmail u/2` or `slack`. The runner counts',
     '   these and tells Rafli when one stays down. Leave the line out when every',
     '   source was read, or when the file says to skip reading this run.',
+    ...(meta.report_to
+      ? [
+          '5. The runner posts your report to Slack itself, exactly as you write it,',
+          '   once you are done. Do not post it yourself, and write it as the post:',
+          '   no remarks about posting or about this run being notify only.',
+        ]
+      : []),
     '',
     'Reply with the report only, in a few short lines.',
     '',
@@ -491,6 +509,12 @@ async function main() {
       } catch (err) {
         console.warn(`[routines] ${name}: log line not written (${err.message}): ${logged}`);
       }
+    }
+    const post = reportPost(meta, { name, ok: result.ok, text: result.text });
+    if (post) {
+      if (await postAsBot(post.channel, post.text, `${name} report`)) console.log(`[routines] ${name}: report posted`);
+    } else if (meta.report_to && !/^[CDGU][A-Z0-9]{8,}$/.test(String(meta.report_to))) {
+      console.warn(`[routines] ${name}: report_to "${meta.report_to}" is not a channel id, report not posted`);
     }
     const down = Object.keys(health.sources);
     if (down.length) console.log(`[routines] ${name}: down ${down.map((s) => `${s} x${health.sources[s].runs}`).join(', ')}`);
