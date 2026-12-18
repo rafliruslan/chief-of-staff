@@ -28,7 +28,6 @@ const WORKSPACE = process.env.AGENT_WORKSPACE || join(HOME, 'A1C', 'agent', 'ham
 const STATE = process.env.AGENT_FEED_STATE || join(HOME, '.local', 'state', 'agentic-browser', 'aside-feed.json');
 const SOURCES = [
   { name: 'aside-u0', args: ['--git-dir', join(HOME, '.local/share/agent-sync/aside-u0.git'), '--work-tree', join(HOME, '.aside/u/0/memory')] },
-  { name: 'aside-u3', args: ['-C', join(HOME, '.local/share/agent-sync/aside-u3')] },
 ];
 // Pages Hammock wrote into Aside by hand on 2026-12-18 came from hammock-memory, so they are not new facts.
 const SKIP = new Set([
