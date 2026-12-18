@@ -35,6 +35,7 @@ const SKIP = new Set([
   'entities/a1c/a1c-company-facts-from-hammock-memory-2026-12-18.md',
   'entities/a1c/a1c-headline-metrics-sources-and-traps.md',
   'reference/shared-memory-setup-hammock-tara-duet-aside.md',
+  'reference/hammock-memory-the-shared-brain.md',
 ]);
 const MAX_PER_FILE = 8000;
 const MAX_TOTAL = 60000;
