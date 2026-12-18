@@ -78,7 +78,7 @@ export function syncStore(store, ctx) {
       state.saveStore(store.name, mem);
     }
 
-    if (store.mode === 'readwrite') {
+    if (store.mode !== 'pull') {
       ok(['add', '-A']);
       const diff = ok(['-c', 'core.quotepath=false', 'diff', '--cached', '--text', '-U0', '--no-color']);
       const hits = findSecrets(diff);
@@ -95,7 +95,7 @@ export function syncStore(store, ctx) {
       const fetched = g(['fetch', '-q', 'origin', store.branch]);
       if (fetched.code !== 0) {
         // The first push never happened (setup stopped after init): make it now.
-        if (store.mode === 'readwrite' && /couldn't find remote ref/i.test(fetched.stderr)) {
+        if (store.mode !== 'pull' && /couldn't find remote ref/i.test(fetched.stderr)) {
           const hits = outgoingSecrets(ok, null);
           if (hits.length) return stop(`possible secret in an unpushed commit: ${listHits(hits)}; rewrite those commits locally, ${RESUME(store.name)}`);
           const first = g(['push', '-q', '-u', 'origin', `HEAD:${store.branch}`]);
@@ -116,9 +116,11 @@ export function syncStore(store, ctx) {
       if (unrelated.length && state.store(store.name).synced) {
         return stop(`the remote has no history in common with this copy; check the remote URL, ${RESUME(store.name)}`);
       }
-      const merged = store.mode === 'pull'
-        ? g(['merge', '--ff-only', '-q', upstream])
-        : g([...as, 'merge', '--no-edit', '-q', ...unrelated, upstream]);
+      // A mirror takes nothing in: the folder is the source and GitHub a copy.
+      const merged = store.mode === 'mirror' ? { code: 0, stderr: '' }
+        : store.mode === 'pull'
+          ? g(['merge', '--ff-only', '-q', upstream])
+          : g([...as, 'merge', '--no-edit', '-q', ...unrelated, upstream]);
       if (merged.code !== 0 && /would be overwritten by merge|untracked working tree files would be/.test(merged.stderr)) {
         // An agent wrote a note after this pass committed: nothing started, nothing lost.
         return { status: 'retry', detail: 'a note changed during the pass; next pass picks it up' };
@@ -140,7 +142,9 @@ export function syncStore(store, ctx) {
       }
 
       if (store.mode === 'pull') return { status: 'ok' };
-      if (ok(['rev-list', '--count', `${upstream}..HEAD`]).trim() === '0') return { status: 'ok' };
+      // Anything pushed to a mirror's remote by someone else is replaced by the folder's copy.
+      const diverged = store.mode === 'mirror' && ok(['rev-list', '--count', `HEAD..${upstream}`]).trim() !== '0';
+      if (!diverged && ok(['rev-list', '--count', `${upstream}..HEAD`]).trim() === '0') return { status: 'ok' };
       // Every commit about to leave, including ones an agent made by itself
       // without the sync: a token removed in a later commit is still in history.
       const leaving = outgoingSecrets(ok, upstream);
@@ -148,7 +152,7 @@ export function syncStore(store, ctx) {
         return stop(`possible secret in an unpushed commit: ${listHits(leaving)}; rewrite those commits locally, ${RESUME(store.name)}`);
       }
       if (attempt === 0) ctx.beforePush?.();
-      const pushed = g(['push', '-q', 'origin', `HEAD:${store.branch}`]);
+      const pushed = g(['push', '-q', ...(store.mode === 'mirror' ? ['--force-with-lease'] : []), 'origin', `HEAD:${store.branch}`]);
       if (pushed.code === 0) return { status: 'ok' };
       if (!/rejected|fetch first|non-fast-forward/.test(pushed.stderr)) {
         return { status: 'offline', detail: firstLine(pushed.stderr) };

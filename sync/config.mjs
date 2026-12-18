@@ -22,7 +22,7 @@ export function loadConfig(text, { home = homedir() } = {}) {
     if (!s.workTree) throw new Error(`config: store ${s.name} needs workTree`);
     if (!s.remote) throw new Error(`config: store ${s.name} needs remote`);
     const mode = s.mode ?? 'readwrite';
-    if (mode !== 'readwrite' && mode !== 'pull') throw new Error(`config: store ${s.name} mode must be readwrite or pull`);
+    if (!['readwrite', 'pull', 'mirror'].includes(mode)) throw new Error(`config: store ${s.name} mode must be readwrite, pull or mirror`);
     return {
       name: s.name,
       workTree: expand(s.workTree, home),

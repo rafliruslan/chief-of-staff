@@ -330,3 +330,26 @@ test('a remote replaced by unrelated history is never merged in after the first 
   assert.match(res.detail, /no history in common/);
   assert.ok(!existsSync(join(a, 'stranger.md')));
 });
+
+test('mirror mode pushes the folder and takes nothing in, even a note written on the remote', () => {
+  const r = rig();
+  const m = r.clone('m'); const x = r.clone('x');
+  r.write(m, 'notes/aside.md', 'from aside\n');
+  r.write(x, 'notes/intruder.md', 'written by someone else\n');
+  syncStore(r.store(x), ctx(r.state('x')));
+  assert.equal(syncStore(r.store(m, { mode: 'mirror' }), ctx(r.state('m'))).status, 'ok');
+  assert.ok(!existsSync(join(m, 'notes/intruder.md')), 'nothing merged into the folder');
+  const check = r.clone('check');
+  assert.equal(r.read(check, 'notes/aside.md'), 'from aside\n');
+  assert.ok(!existsSync(join(check, 'notes/intruder.md')), 'the remote is a copy of the folder');
+});
+
+test('mirror mode puts back the remote when someone else changed it and the folder did not', () => {
+  const r = rig();
+  const m = r.clone('m'); const x = r.clone('x');
+  r.write(x, 'notes/intruder.md', 'written by someone else\n');
+  syncStore(r.store(x), ctx(r.state('x')));
+  assert.equal(syncStore(r.store(m, { mode: 'mirror' }), ctx(r.state('m'))).status, 'ok');
+  const check = r.clone('check');
+  assert.ok(!existsSync(join(check, 'notes/intruder.md')));
+});

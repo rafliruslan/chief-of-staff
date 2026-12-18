@@ -38,3 +38,8 @@ test('expand leaves other paths alone', () => {
   assert.equal(expand('/abs', home), '/abs');
   assert.equal(expand('~other/x', home), '~other/x');
 });
+
+test('mirror is an accepted store mode', () => {
+  const c = loadConfig(one({ name: 'aside-u0', workTree: '~/a', remote: 'r', mode: 'mirror' }), { home: '/h' });
+  assert.equal(c.stores[0].mode, 'mirror');
+});

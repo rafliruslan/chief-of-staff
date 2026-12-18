@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.agentic-browser.aside-feed</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/rafli/.local/opt/node/bin/node</string>
+		<string>/Users/rafli/A1C/agent/agentic-browser/bridge/aside-feed.mjs</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>AGENT_WORKSPACE</key>
+		<string>/Users/rafli/A1C/agent/hammock-memory</string>
+		<key>PATH</key>
+		<string>/Users/rafli/.local/opt/node/bin:/Users/rafli/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+	</dict>
+	<key>StartInterval</key>
+	<integer>300</integer>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardOutPath</key>
+	<string>/Users/rafli/Library/Logs/agentic-browser-aside-feed.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/rafli/Library/Logs/agentic-browser-aside-feed.log</string>
+</dict>
+</plist>
