@@ -19,7 +19,7 @@ import { PERSONA, REPLY_NOTE } from './persona.mjs';
 import { createSessionStore, DEFAULT_STATE_PATH } from './sessions.mjs';
 import { createPendingStore, DEFAULT_PENDING_PATH } from './pending.mjs';
 import { createQueue } from './queue.mjs';
-import { fetchThreadContext, fetchDmContext, composeTask, locationNote, dmLocationNote, describeFiles } from './thread.mjs';
+import { fetchThreadContext, fetchDmContext, composeTask, locationNote, describeFiles } from './thread.mjs';
 import { hearClips } from './transcribe.mjs';
 import { parseMention, formatResult } from './text.mjs';
 import { buildBlocks } from './blocks.mjs';
@@ -127,12 +127,11 @@ const DEFAULT_CONCURRENCY = 3;
  * A chat's whole session is read again on every model call, so a long one slows
  * every step: one direct message went from 53K to 480K tokens in an afternoon,
  * and a trivial reply took 6 to 8 seconds. Past this size the next turn starts a
- * fresh session. A DM keeps its last messages (more of them just after the
- * restart) and the agent can search memory for the rest. `MAX_SESSION_TOKENS` in
+ * fresh session. The thread's last messages still go in as context, and the
+ * agent can search memory for the rest. `MAX_SESSION_TOKENS` in
  * the env overrides it, and 0 turns it off.
  */
 const DEFAULT_MAX_SESSION_TOKENS = 150_000;
-const ROTATED_DM_LIMIT = 25;
 const ROTATED_NOTE =
   'This chat ran long, so its earlier turns were cleared to keep you fast. The recent messages above are all you remember of it. ' +
   'Before you say you do not know something we may have covered, search memory.';
@@ -214,8 +213,8 @@ async function main() {
   // Workflow bots whose posts that tag the agent run as the operator. See roles.asTrustedBot.
   const TRUSTED_BOTS = new Set(parseList(env.TRUSTED_BOTS));
   const { SLACK_BOT_TOKEN, SLACK_APP_TOKEN, ALLOWED_USER, ALLOWED_CHANNEL, MAX_CONCURRENT, TEAM_USERS, TEAM_CHANNELS, OPS_USERS } = env;
-  // Direct messages are off unless TEAM_DMS=1. Then a DM with the bot is a
-  // conversation in itself: no tag, no thread, one session per DM.
+  // Direct messages are off unless TEAM_DMS=1. Then a DM needs no tag, and each
+  // top-level message starts a conversation answered in its own thread.
   const DMS = env.TEAM_DMS === '1';
 
   const concurrency = Number.parseInt(MAX_CONCURRENT, 10) > 0
@@ -234,12 +233,11 @@ async function main() {
   // The operator, plus optional teammates in listed channels only. See roles.mjs.
   const roles = createRoles({ operator: ALLOWED_USER, teamUsers: TEAM_USERS, teamChannels: TEAM_CHANNELS, opsUsers: OPS_USERS, dms: DMS });
 
-  // A top-level message in a DM has no thread to hold the conversation, so the
-  // DM itself is the conversation: it keys the session, the queue and the run
-  // registry, and the reply is posted flat. A reply inside a thread in a DM
-  // keeps the thread model.
-  const isFlatDm = (event) => DMS && event.channel_type === 'im' && !event.thread_ts;
-  const convKeyFor = (event) => (isFlatDm(event) ? `dm:${event.channel}` : event.thread_ts || event.ts);
+  // A top-level message in a DM starts a thread, as a mention in a channel does.
+  // It differs in two ways: it is given the DM's recent messages as context, and
+  // an interrupt typed there means the run already going in that DM.
+  const isDm = (event) => DMS && event.channel_type === 'im';
+  const startsDmThread = (event) => isDm(event) && !event.thread_ts;
 
   // Under TEAM_CHANNELS=*, a teammate's role depends on whether the
   // conversation is a channel or a (group) DM. A message event says so in
@@ -373,7 +371,7 @@ async function main() {
     // disk read per message to compute a value nobody uses is the kind of cost
     // that only shows up in a busy workspace.
     const subscribed = MENTION_ONLY ? false : await subscriptions.isSubscribed(event.thread_ts);
-    const direct = DMS && event.channel_type === 'im';
+    const direct = isDm(event);
     if (!shouldHandle(event, { botUserId, allowedUser: gateUserFor(roles, event, ALLOWED_USER), subscribed, mentionOnly: MENTION_ONLY, direct })) return;
     // A DM that tags the bot may also arrive as app_mention. Whichever comes
     // first runs; the other finds it taken.
@@ -401,14 +399,17 @@ async function main() {
    * @returns {Promise<boolean>} true when the message was an interrupt and is
    *   fully handled, so the caller must not also treat it as a turn.
    */
-  async function handleInterrupt({ event, client, text }) {
-    const parsed = parseInterrupt(text ?? event.text);
+  async function handleInterrupt({ event: raw, client, text }) {
+    const parsed = parseInterrupt(text ?? raw.text);
     if (!parsed) return false;
 
+    // At the top of a DM there is no thread to name the run, so it is the newest
+    // one going in that DM, and the answer goes to that run's thread.
+    const latest = startsDmThread(raw) ? runs.latestIn(raw.channel) : null;
+    const event = latest ? { ...raw, thread_ts: latest } : raw;
     const threadTs = event.thread_ts || event.ts;
-    // Where a flat DM's run is filed, and where replies go: nowhere, flat.
-    const runKey = convKeyFor(event);
-    const replyAt = isFlatDm(event) ? {} : { thread_ts: threadTs };
+    const runKey = threadTs;
+    const replyAt = { thread_ts: threadTs };
     // Read before stopping: the handle goes away with the run.
     const startedBy = runs.startedBy(runKey);
     // A teammate may stop or steer only a run they started. The operator may
@@ -478,10 +479,9 @@ async function main() {
 
     const channel = event.channel;
     const threadTs = event.thread_ts || event.ts;
-    // A flat DM is filed under the DM and answered with no thread. See isFlatDm.
-    const flat = isFlatDm(event);
-    const convKey = convKeyFor(event);
-    const replyAt = flat ? {} : { thread_ts: threadTs };
+    const convKey = threadTs;
+    const replyAt = { thread_ts: threadTs };
+    const newDm = startsDmThread(event);
     const mentioned = parseMention(text ?? event.text, botUserId);
     // Route on what the user typed, then strip the routing marker so the model is
     // never handed "deep:" as part of the task.
@@ -544,8 +544,7 @@ async function main() {
           // messages in the thread read as theirs and the operator's as someone else's.
           allowedUser: role === TEAM ? event.user : ALLOWED_USER,
         };
-        // Looked up before the context is fetched: a session that has grown too
-        // long is dropped here, and a DM then gets more of its recent messages.
+        // A session that has grown too long is dropped here.
         let existing = await sessions.get(sessionKey);
         let rotated = false;
         if (existing && maxSessionTokens > 0) {
@@ -558,18 +557,18 @@ async function main() {
           }
         }
 
-        const threadContext = flat
-          ? await fetchDmContext(client, { ...contextArgs, ...(rotated ? { limit: ROTATED_DM_LIMIT } : {}) })
+        const threadContext = newDm
+          ? await fetchDmContext(client, contextArgs)
           : await fetchThreadContext(client, { ...contextArgs, threadTs });
 
         const sessionId = existing || (await sessions.idFor(sessionKey));
         const isNew = !existing;
 
-        const task = composeTask(prompt, threadContext);
-        const slackTitle = runTitle(flat ? 'Slack DM' : 'Slack thread', prompt);
+        const task = composeTask(prompt, threadContext, { newDm });
+        const slackTitle = runTitle(isDm(event) ? 'Slack DM' : 'Slack thread', prompt);
         // Who she is browsing as, before what she is being asked. An empty
         // string when unknown, so nothing is claimed that is not known.
-        const note = [roleNote(role, event.user), identityNote(IDENTITY), (flat ? dmLocationNote({ channel }) : locationNote({ channel, threadTs })), late ? lateNote(event.ts, late === true ? undefined : late) : '', rotated ? ROTATED_NOTE : '', REPLY_NOTE]
+        const note = [roleNote(role, event.user), identityNote(IDENTITY), locationNote({ channel, threadTs }), late ? lateNote(event.ts, late === true ? undefined : late) : '', rotated ? ROTATED_NOTE : '', REPLY_NOTE]
           .filter(Boolean)
           .join('\n\n');
         // Persona on a thread's first turn only. After that it lives in the
@@ -707,7 +706,7 @@ async function main() {
         // Only worth recording when a follow-up could act on it. Under
         // mention-only nothing reads the store, so writing it every reply just
         // grows a file that is never opened.
-        if (ok && !MENTION_ONLY && !flat) await subscriptions.subscribe(threadTs, { channel });
+        if (ok && !MENTION_ONLY) await subscriptions.subscribe(threadTs, { channel });
       } catch (err) {
         console.error('[agent] run failed:', err);
         try {

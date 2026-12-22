@@ -119,6 +119,20 @@ test('tracking without metadata still works', () => {
   assert.equal(runs.isRunning('t1'), true);
 });
 
+test('latestIn finds the newest run in a channel, and only there', () => {
+  const runs = createRunRegistry();
+  const second = fakeChild();
+  runs.track('1.1', fakeChild(), { channel: 'D1', ts: '1.1' });
+  runs.track('2.2', second, { channel: 'D1', ts: '2.2' });
+  runs.track('3.3', fakeChild(), { channel: 'C9', ts: '3.3' });
+  runs.track('linear', fakeChild());
+  assert.equal(runs.latestIn('D1'), '2.2');
+  second.emit('exit');
+  assert.equal(runs.latestIn('D1'), '1.1');
+  assert.equal(runs.latestIn('D2'), null);
+  assert.equal(runs.latestIn(undefined), null);
+});
+
 // --- a kill is not a failure ------------------------------------------------
 //
 // A SIGKILLed child exits non-zero, so the run reports failure and the bridge

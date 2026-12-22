@@ -50,6 +50,8 @@ export function createRunRegistry({ log = console } = {}) {
           // Already gone. Nothing to do.
         }
       }
+      // Deleted first, so the map stays in order of start. See latestIn.
+      live.delete(key);
       live.set(key, { child, startedBy });
       // Self-cleaning: a run that ends on its own must stop looking busy, or a
       // later interrupt kills nothing and reports that it did.
@@ -72,6 +74,11 @@ export function createRunRegistry({ log = console } = {}) {
      */
     startedBy(key) {
       return live.get(key)?.startedBy ?? null;
+    },
+
+    /** The key of the newest run started from `channel`, or null. */
+    latestIn(channel) {
+      return [...live].filter(([, run]) => channel && run.startedBy?.channel === channel).at(-1)?.[0] ?? null;
     },
 
     /**

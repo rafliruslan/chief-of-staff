@@ -199,35 +199,40 @@ export async function fetchThreadContext(client, { channel, threadTs, botUserId,
 }
 
 /**
- * The last few messages of a direct message, for the turn that answers the next.
+ * The last few messages of a direct message, for a turn that starts a new
+ * thread there.
  *
- * A DM has no thread, so the session alone cannot know what the bot itself sent
- * there: a question it asked in a DM ("OK to file this? Reply yes or no") leaves
- * no trace in the session, and the reply would arrive with no question. History
- * comes newest first, so it is reversed. Fails to '' like fetchThreadContext.
+ * Someone who answers "yes" at the top of a DM, not in the thread, starts a new
+ * session that never saw the question. So the recent messages go in, and because
+ * history leaves out thread replies, so do the newest replies of whichever thread
+ * was active last, placed under the message that opened it. History comes newest
+ * first, so it is reversed. Fails to '' like fetchThreadContext, and without the
+ * replies if only those fail.
  */
 export const DM_LIMIT = 10;
+export const DM_REPLY_LIMIT = 6;
 
 export async function fetchDmContext(client, { channel, botUserId, skipTs, allowedUser, limit = DM_LIMIT }) {
   if (!channel) return '';
   try {
     const res = await client.conversations.history({ channel, limit: limit + 1 });
     const messages = [...(res?.messages || [])].reverse();
+    const lastReply = (m) => tsKey(m.latest_reply ?? m.ts);
+    const active = messages
+      .filter((m) => m && m.ts !== skipTs && Number(m.reply_count) > 0)
+      .reduce((best, m) => (!best || lastReply(m) > lastReply(best) ? m : best), null);
+    if (active) {
+      try {
+        const replies = await recentReplies(client, { channel, threadTs: active.ts, limit: DM_REPLY_LIMIT + 1 });
+        messages.splice(messages.indexOf(active) + 1, 0, ...replies.filter((m) => m.ts !== active.ts));
+      } catch {
+        // The top-level messages are still worth having.
+      }
+    }
     return formatThread(messages, botUserId, skipTs, allowedUser);
   } catch {
     return '';
   }
-}
-
-/** Where a flat DM reply goes, so she can attach files to it. Counterpart of locationNote. */
-export function dmLocationNote({ channel }) {
-  if (!channel) return '';
-  return `You are replying in a direct message with this person, Slack channel \`${channel}\`. Your text reply is posted for you; say it once.
-
-To attach a file or screenshot, save it in the workspace or /tmp and use
-\`mcp__slack__upload\` with this channel and no thread. Never claim you attached
-something you did not. Say it plainly instead.
-If you are asked for something you cannot deliver here, say so plainly rather than leaving it out.`;
 }
 
 /**
@@ -259,14 +264,17 @@ something you did not. Say it plainly instead.
 If you are asked for something you cannot deliver here, say so plainly rather than leaving it out.`;
 }
 
-export function composeTask(prompt, threadContext) {
+export function composeTask(prompt, threadContext, { newDm = false } = {}) {
   const hasPrompt = Boolean(prompt && prompt.trim());
   const hasContext = Boolean(threadContext && threadContext.trim());
 
   if (hasPrompt && !hasContext) return prompt;
 
   if (hasPrompt && hasContext) {
-    return `Slack thread so far, for context. You may already know some of this:
+    const heading = newDm
+      ? 'Recent messages in this direct message, for context. The message below starts a new thread: it may answer one of these or be about something else.'
+      : 'Slack thread so far, for context. You may already know some of this:';
+    return `${heading}
 
 ${threadContext}
 

@@ -243,10 +243,47 @@ test('fetchDmContext returns nothing when Slack refuses', async () => {
   assert.equal(await fetchDmContext(client, { channel: 'D1', botUserId: 'UBOT' }), '');
 });
 
-test('dmLocationNote names the channel and says no thread', async () => {
-  const { dmLocationNote } = await import('./thread.mjs');
-  assert.match(dmLocationNote({ channel: 'D1' }), /`D1`/);
-  assert.equal(dmLocationNote({}), '');
+const dmHistory = [
+  { ts: '9.0', user: 'U_A', text: 'yes' },
+  { ts: '5.0', user: 'U_A', text: 'newer, quiet', reply_count: 1, latest_reply: '6.0' },
+  { ts: '1.0', user: 'U_A', text: 'file a ticket', reply_count: 2, latest_reply: '8.0' },
+];
+
+test('fetchDmContext adds the replies of the thread active last, under its opener', async () => {
+  const { fetchDmContext } = await import('./thread.mjs');
+  const asked = [];
+  const client = {
+    conversations: {
+      history: async () => ({ messages: dmHistory }),
+      replies: async ({ ts }) => {
+        asked.push(ts);
+        return { messages: [
+          { ts: '1.0', user: 'U_A', text: 'file a ticket' },
+          { ts: '8.0', bot_id: 'B1', user: 'UBOT', text: 'OK to file this?' },
+        ] };
+      },
+    },
+  };
+  const out = await fetchDmContext(client, { channel: 'D1', botUserId: 'UBOT', skipTs: '9.0', allowedUser: 'U_A' });
+  assert.deepEqual(asked, ['1.0']);
+  assert.equal(out, '[the user] file a ticket\n[the agent] OK to file this?\n[the user] newer, quiet');
+});
+
+test('fetchDmContext keeps the top-level messages when the replies cannot be read', async () => {
+  const { fetchDmContext } = await import('./thread.mjs');
+  const client = {
+    conversations: {
+      history: async () => ({ messages: dmHistory }),
+      replies: async () => { throw new Error('ratelimited'); },
+    },
+  };
+  const out = await fetchDmContext(client, { channel: 'D1', botUserId: 'UBOT', skipTs: '9.0', allowedUser: 'U_A' });
+  assert.equal(out, '[the user] file a ticket\n[the user] newer, quiet');
+});
+
+test('a new DM thread is told the messages above may be unrelated', () => {
+  assert.match(composeTask('yes', '[the agent] OK?', { newDm: true }), /starts a new thread/);
+  assert.match(composeTask('yes', '[the agent] OK?'), /^Slack thread so far/);
 });
 
 test('formatThread keeps a long message whole when given the tool cap', () => {
