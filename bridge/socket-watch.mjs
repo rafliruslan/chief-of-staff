@@ -17,28 +17,38 @@
  * in flight posts its reply over HTTP, not the socket, so it gets up to
  * GRACE_MS more to finish first.
  *
+ * Unless Slack cannot be reached at all. Then the fault is the network, a
+ * restart lands in the same outage and only costs the runs in flight, so it
+ * waits. Once Slack answers again the client gets SETTLE_MS to reconnect on
+ * its own before the clock above counts. See slack-net.mjs.
+ *
  * Every drop and recovery is logged with a time, so the next incident shows
  * how long the bridge was deaf instead of leaving a guess.
  *
  * `onReconnect(downSince)` runs on each recovery, so the caller can look for
- * mentions sent while there was no socket. See catchup.mjs.
+ * messages sent while there was no socket. See catchup.mjs. `onUp(now)` runs on
+ * every check that finds the socket up, so the caller can record it.
  */
 
-export const CHECK_MS = 30 * 1000;
+export const CHECK_MS = 15 * 1000;
 export const STALE_MS = 3 * 60 * 1000;
 export const GRACE_MS = 10 * 60 * 1000;
+export const SETTLE_MS = 45 * 1000;
 
 const DOWN_EVENTS = ['connecting', 'reconnecting', 'disconnecting', 'disconnected'];
 
 /**
- * What to do now. 'ok' while connected or not down long enough, 'wait' while
- * stale but a run is in flight and the grace has not run out, else 'exit'.
+ * What to do now. 'ok' while connected or not down long enough, 'offline' while
+ * Slack cannot be reached, 'wait' while stale but a run is in flight and the
+ * grace has not run out, else 'exit'. `reachableSince` is when Slack was last
+ * found to answer again, null while it does not.
  */
-export function verdict({ up, since, now, busy = false, staleMs = STALE_MS, graceMs = GRACE_MS }) {
+export function verdict({ up, since, reachableSince = since, now, busy = false, staleMs = STALE_MS, graceMs = GRACE_MS, settleMs = SETTLE_MS }) {
   if (up) return 'ok';
-  const down = now - since;
-  if (down < staleMs) return 'ok';
-  return busy && down < staleMs + graceMs ? 'wait' : 'exit';
+  if (reachableSince === null) return 'offline';
+  const stale = Math.max(since + staleMs, reachableSince === since ? since : reachableSince + settleMs);
+  if (now < stale) return 'ok';
+  return busy && now < stale + graceMs ? 'wait' : 'exit';
 }
 
 const secs = (ms) => `${Math.round(ms / 1000)}s`;
@@ -54,12 +64,15 @@ export function watchSocket({
   intervalMs = CHECK_MS,
   staleMs = STALE_MS,
   graceMs = GRACE_MS,
+  settleMs = SETTLE_MS,
+  reachable = async () => true,
   now = () => Date.now(),
   log = console,
   exit = (code) => process.exit(code),
   onReconnect = () => {},
+  onUp = () => {},
 }) {
-  const state = { up: true, since: now() };
+  const state = { up: true, since: now(), reachableSince: now() };
   const stamp = () => new Date(now()).toISOString();
 
   client.on('connected', () => {
@@ -75,22 +88,48 @@ export function watchSocket({
       if (!state.up) return;
       state.up = false;
       state.since = now();
+      // Taken as reachable until a check says otherwise.
+      state.reachableSince = state.since;
       log.log?.(`[slack] ${stamp()} socket ${name}, waiting for it to come back`);
     });
   }
 
   let waiting = false;
-  const timer = setInterval(() => {
-    const v = verdict({ ...state, now: now(), busy: busy(), staleMs, graceMs });
-    if (v === 'ok') { waiting = false; return; }
+  let checking = false;
+  let done = false;
+  const check = async () => {
+    if (state.up) onUp(now());
+    else {
+      const drop = state.since;
+      const answers = await reachable();
+      // It may have reconnected, or dropped again, during the check.
+      if (state.up || state.since !== drop) return;
+      if (!answers) {
+        if (state.reachableSince !== null) log.log?.(`[slack] ${stamp()} no network; staying up until it returns`);
+        state.reachableSince = null;
+      } else if (state.reachableSince === null) {
+        state.reachableSince = now();
+        log.log?.(`[slack] ${stamp()} network is back; waiting for the socket`);
+      }
+    }
+    const v = verdict({ ...state, now: now(), busy: busy(), staleMs, graceMs, settleMs });
+    if (v === 'ok' || v === 'offline') { waiting = false; return; }
     if (v === 'wait') {
       if (!waiting) log.error?.(`[slack] ${stamp()} socket down ${secs(now() - state.since)}; a run is in flight, restarting once it ends`);
       waiting = true;
       return;
     }
+    done = true;
     clearInterval(timer);
     log.error?.(`[slack] ${stamp()} socket down ${secs(now() - state.since)} and not coming back; exiting so launchd restarts the bridge`);
     exit(0);
+  };
+  const timer = setInterval(() => {
+    if (checking || done) return;
+    checking = true;
+    check()
+      .catch((err) => log.error?.(`[slack] ${stamp()} socket check failed: ${err.message}`))
+      .finally(() => { checking = false; });
   }, intervalMs);
   timer.unref?.();
   return { timer, state };

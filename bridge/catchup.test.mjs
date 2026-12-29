@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isMention, answered, createSeen, findMissed, createCatchup, lateNote } from './catchup.mjs';
+import { isMention, answered, createSeen, findMissed, createCatchup, lateNote, startupSince, LOOKBACK_MS, STARTUP_MS, STARTUP_MAX_MS, DM_THREAD_MS } from './catchup.mjs';
+import { createRoles } from './roles.mjs';
 
 const BOT = 'UBOT';
 const quiet = { log() {}, warn() {}, error() {} };
@@ -152,4 +153,83 @@ test('isMention: a listed workflow post that tags the bot counts; other bot post
   assert.equal(isMention({ ...wf, bot_id: 'B0OTHER' }, 'UBOT', trusted), false);
   assert.equal(isMention({ ...wf, text: 'no tag' }, 'UBOT', trusted), false);
   assert.equal(isMention({ user: 'U1', text: '<@UBOT> hi', ts: '2.0' }, 'UBOT', trusted), true, 'people unchanged');
+});
+
+// --- direct messages ---------------------------------------------------------
+
+function dmClient({ ims, history, replies = {}, imError = null }) {
+  const client = fakeClient({ channels: [{ id: 'C1' }], history, replies });
+  const all = client.users.conversations;
+  client.users.conversations = async (a) => {
+    if (a.types !== 'im') return all(a);
+    if (imError) throw Object.assign(new Error('x'), { data: { error: imError } });
+    return { channels: ims };
+  };
+  return client;
+}
+
+test('every unanswered message in a served DM is found, tagged or not', async () => {
+  const client = dmClient({
+    ims: [{ id: 'D1', user: 'U1' }, { id: 'D2', user: 'U_GUEST' }],
+    history: {
+      C1: [{ ts: ts(1290), user: 'U1', text: 'untagged in a channel' }],
+      D1: [
+        { ts: ts(1300), user: 'U1', text: 'hello?' },
+        { ts: ts(1310), user: 'U1', text: 'done', reactions: [{ name: 'white_check_mark', users: [BOT] }] },
+        { ts: ts(1320), user: BOT, bot_id: 'B1', text: 'a note from the bot' },
+        { ts: ts(1330), user: 'U1', subtype: 'message_changed', text: 'edit' },
+        { ts: ts(1340), user: 'U1', subtype: 'file_share', text: '', files: [{ name: 'a.png' }] },
+        { ts: ts(900), user: 'U1', text: 'before the window' },
+        { ts: ts(20), user: 'U1', text: 'old opener', reply_count: 2, latest_reply: ts(1400) },
+      ],
+      D2: [{ ts: ts(1300), user: 'U_GUEST', text: 'hi' }],
+    },
+    replies: { [`D1/${ts(20)}`]: [
+      { ts: ts(1350), user: BOT, text: 'ok', thread_ts: ts(20) },
+      { ts: ts(1400), user: 'U1', text: 'and this?', thread_ts: ts(20) },
+    ] },
+  });
+  const got = await findMissed({ client, botUserId: BOT, since: 1000e3, until: 1600e3, log: quiet, servesDm: (u) => u === 'U1' });
+  assert.deepEqual(got.map((m) => [m.channel, m.ts, m.thread_ts, m.direct]), [
+    ['D1', ts(1300), undefined, true],
+    ['D1', ts(1340), undefined, true],
+    ['D1', ts(1400), ts(20), true],
+  ]);
+  const read = client.calls.filter(([k]) => k === 'history').map(([, a]) => a);
+  assert.deepEqual(read.map((a) => a.channel), ['C1', 'D1'], 'a DM the bot does not serve is never read');
+  assert.equal(Number(read[1].oldest), (1000e3 - DM_THREAD_MS) / 1000);
+});
+
+test('DMs are left alone when they are switched off', async () => {
+  const client = dmClient({ ims: [{ id: 'D1', user: 'U1' }], history: { D1: [{ ts: ts(1300), user: 'U1', text: 'hi' }] } });
+  assert.deepEqual(await findMissed({ client, botUserId: BOT, since: 1000e3, until: 1600e3, log: quiet }), []);
+});
+
+test('channels are still read when DMs cannot be listed', async () => {
+  const warned = [];
+  const client = dmClient({ imError: 'missing_scope', history: { C1: [{ ts: ts(1300), user: 'U1', text: `<@${BOT}> hi` }] } });
+  const got = await findMissed({ client, botUserId: BOT, since: 1000e3, until: 1600e3, log: { warn: (s) => warned.push(s) }, servesDm: () => true });
+  assert.equal(got.length, 1);
+  assert.match(warned[0], /could not list direct messages: missing_scope/);
+});
+
+test('the DM filter the bridge uses admits the operator and teammates, nobody else', async () => {
+  const roles = createRoles({ operator: 'U_OP', teamUsers: 'U_T', teamChannels: '*', dms: true });
+  const client = dmClient({
+    ims: ['U_OP', 'U_T', 'U_GUEST'].map((u) => ({ id: `D_${u}`, user: u })),
+    history: Object.fromEntries(['U_OP', 'U_T', 'U_GUEST'].map((u) => [`D_${u}`, [{ ts: ts(1300), user: u, text: 'hi' }]])),
+  });
+  const got = await findMissed({
+    client, botUserId: BOT, since: 1000e3, until: 1600e3, log: quiet,
+    servesDm: (user, channel) => Boolean(roles.roleOf(user, channel, 'im')),
+  });
+  assert.deepEqual(got.map((m) => m.user), ['U_OP', 'U_T']);
+});
+
+test('a startup looks back to the last time the socket was up, within limits', () => {
+  const now = 1e12;
+  assert.equal(startupSince(now, null), now - STARTUP_MS);
+  assert.equal(startupSince(now, now - 60e3), now - STARTUP_MS, 'a quick restart keeps the default');
+  assert.equal(startupSince(now, now - 5 * 3600e3), now - 5 * 3600e3 - LOOKBACK_MS);
+  assert.equal(startupSince(now, now - 9 * 86400e3), now - STARTUP_MAX_MS);
 });

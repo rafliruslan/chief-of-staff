@@ -205,12 +205,19 @@ answering.
   `socket-watch.mjs` follows the client's own events and exits after three
   minutes down, so the service manager starts a fresh bridge. A run in flight
   gets ten more minutes first, since it replies over HTTP.
-- **Mentions sent while it is deaf are gone.** Slack delivers an event to
+- **The internet goes, and the bridge sleeps through its return.** A restart
+  cannot fix a network, and the Slack library's waits grow to many minutes. So
+  while Slack cannot be reached the bridge stays up and keeps trying, and a
+  bridge that starts with no network waits for one (`slack-net.mjs`). No wait is
+  over 15 seconds, so it is usually back within a minute of the internet.
+- **Messages sent while it is deaf are gone.** Slack delivers an event to
   whatever socket is open, retries for a few minutes, then gives up, so a
   laptop with its lid shut misses whatever was sent meanwhile. After every
   reconnect, and once at startup, `catchup.mjs` reads recent channel and thread
   history for mentions with no reaction or reply from the bot, and answers them
-  with a note that they arrived late. One already seen live is skipped, so a
+  with a note that they arrived late. With `TEAM_DMS=1` it does the same for any
+  message in the DMs of the people it serves. A startup looks back to when the
+  socket was last up (`last-up.mjs`), at least two hours and at most a day. One already seen live is skipped, so a
   late retry from Slack is not answered twice, and a late `!stop` is never
   replayed into whatever is running now.
 - **An upgrade deletes the binary it runs on.** `binary-watch.mjs` exits when

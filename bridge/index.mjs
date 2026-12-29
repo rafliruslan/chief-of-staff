@@ -40,7 +40,9 @@ import { createRunRegistry } from './runs.mjs';
 import { createRelayClient, createLinearHandler, startPoller, runPolicy } from './linear.mjs';
 import { watchOwnBinary } from './binary-watch.mjs';
 import { watchSocket } from './socket-watch.mjs';
-import { createCatchup, createSeen, lateNote, LOOKBACK_MS, STARTUP_MS } from './catchup.mjs';
+import { slackReachable, waitForSlack, WEB_RETRY, SOCKET_CLIENT_OPTIONS } from './slack-net.mjs';
+import { createLastUp } from './last-up.mjs';
+import { createCatchup, createSeen, lateNote, startupSince, LOOKBACK_MS } from './catchup.mjs';
 import { createDrain, termDrainMs } from './drain.mjs';
 
 const { App } = bolt;
@@ -290,10 +292,16 @@ async function main() {
     `${cdpUrl ? `, CDP at ${cdpUrl}` : ', not CDP, health preflight off'}`,
   );
 
+  // Before the first Slack call, so a start during an outage connects within
+  // seconds of the network returning. See slack-net.mjs.
+  await waitForSlack({ log: console });
   const app = new App({
     token: SLACK_BOT_TOKEN,
     appToken: SLACK_APP_TOKEN,
     socketMode: true,
+    clientOptions: { retryConfig: WEB_RETRY },
+    // Bolt hands these to the socket's own client, not to an installer.
+    installerOptions: { clientOptions: SOCKET_CLIENT_OPTIONS },
   });
 
   const sessions = createSessionStore({ path: DEFAULT_STATE_PATH });
@@ -470,7 +478,7 @@ async function main() {
     }
 
     // Restarting: the runs in flight finish, this one waits for the next
-    // process. Kept rather than dropped, because a DM is never caught up.
+    // process, which answers it first.
     if (drain.draining) {
       await deferred.add(event.channel, event.ts, { event, text });
       console.log(`[agent] restarting; kept ${event.ts} for after`);
@@ -857,16 +865,24 @@ async function main() {
   console.log(roles.teamEnabled ? `[agent] team access on: ${roles.counts.users} user(s) in ${roles.counts.channels} channel(s)` : '[agent] team access off: operator only');
   console.log(`[agent] direct messages ${DMS ? 'on' : 'off'}`);
 
-  // Mentions sent while there was no socket are never delivered. Look for
+  // Messages sent while there was no socket are never delivered. Look for
   // them once now, for the time this bridge was not running, and after every
   // reconnect from a little before the drop. See catchup.mjs.
+  const lastUp = createLastUp({ path: join(dirname(DEFAULT_PENDING_PATH), 'last-up.json') });
+  const startFrom = startupSince(Date.now(), await lastUp.read());
   const catchUp = createCatchup({
     client: app.client,
     botUserId,
     seen,
     isInterrupt: (text) => Boolean(parseInterrupt(text)),
     trustedBots: TRUSTED_BOTS,
+    servesDm: DMS ? (user, channel) => Boolean(roles.roleOf(user, channel, 'im')) : null,
     dispatch: async (m) => {
+      if (m.direct) {
+        const event = { type: 'message', channel_type: 'im', channel: m.channel, ts: m.ts, thread_ts: m.thread_ts, user: m.user, text: m.text, files: m.files };
+        await handleTurn({ event, client: app.client, text: event.text, late: true });
+        return;
+      }
       const event = asTrustedBot({ type: 'app_mention', channel: m.channel, ts: m.ts, thread_ts: m.thread_ts, user: m.user, bot_id: m.bot_id, text: m.text, files: m.files }, TRUSTED_BOTS, ALLOWED_USER);
       if (event.viaBot) event.text = `${WORKFLOW_NOTE}\n\n${event.text ?? ''}`;
       await withKind(event, app.client);
@@ -886,7 +902,7 @@ async function main() {
     handleTurn({ event: k.event, client: app.client, text: k.text, late: 'while the bridge restarted' })
       .catch((err) => console.error(`[agent] kept request ${k.ts} failed:`, err));
   }
-  catchUp(Date.now() - STARTUP_MS, 'startup');
+  catchUp(startFrom, 'startup').then(() => lastUp.write(Date.now()));
 
   // When brew deletes the node binary this process started on, exit so
   // launchd restarts it on the current one. Finishes the runs in flight and
@@ -900,7 +916,9 @@ async function main() {
     busy: () => runs.size() > 0,
     log: console,
     exit: (code) => exitAfterDrain(code, 'socket down'),
+    reachable: slackReachable,
     onReconnect: (downSince) => catchUp(downSince - LOOKBACK_MS, 'reconnect'),
+    onUp: (at) => lastUp.write(at),
   });
 
   // Linear, when the env names a relay. After the lock, so a refused duplicate

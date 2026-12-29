@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { verdict, watchSocket, STALE_MS, GRACE_MS } from './socket-watch.mjs';
+import { verdict, watchSocket, STALE_MS, GRACE_MS, SETTLE_MS } from './socket-watch.mjs';
 
 const quiet = { log() {}, error() {} };
 
@@ -106,4 +106,59 @@ test('a recovery reports when the drop began, so a catch-up can start there', as
   client.emit('connected');
   clearInterval(w.timer);
   assert.deepEqual(got, [5_000], 'once, for the real recovery, from the first drop');
+});
+
+// --- the network being down is not the socket being stuck --------------------
+
+test('with no network it never exits, however long, even with a run going', () => {
+  const down = { up: false, since: 0, reachableSince: null, now: 100 * STALE_MS };
+  assert.equal(verdict(down), 'offline');
+  assert.equal(verdict({ ...down, busy: true }), 'offline');
+});
+
+test('once the network is back the client gets a moment, then the bridge exits', () => {
+  const back = { up: false, since: 0, reachableSince: 50 * STALE_MS };
+  assert.equal(verdict({ ...back, now: 50 * STALE_MS + SETTLE_MS - 1 }), 'ok');
+  assert.equal(verdict({ ...back, now: 50 * STALE_MS + SETTLE_MS }), 'exit');
+  assert.equal(verdict({ ...back, now: 50 * STALE_MS + SETTLE_MS, busy: true }), 'wait');
+  assert.equal(verdict({ ...back, now: 50 * STALE_MS + SETTLE_MS + GRACE_MS, busy: true }), 'exit');
+});
+
+test('an outage is sat out, then a socket that stays dead is restarted', async () => {
+  let t = 0;
+  let net = false;
+  const client = new EventEmitter();
+  const exits = [];
+  const lines = [];
+  const w = watchSocket({
+    client, intervalMs: 5, staleMs: 100, graceMs: 100, settleMs: 50, now: () => t,
+    reachable: async () => net, log: { log: (s) => lines.push(s), error: (s) => lines.push(s) }, exit: (c) => exits.push(c),
+  });
+  const tick = () => new Promise((r) => setTimeout(r, 30));
+  client.emit('reconnecting');
+  t += 100_000;
+  await tick();
+  assert.deepEqual(exits, []);
+  net = true;
+  await tick();
+  assert.deepEqual(exits, [], 'still inside the settle time');
+  t += 60;
+  await tick();
+  clearInterval(w.timer);
+  assert.deepEqual(exits, [0]);
+  assert.equal(lines.filter((s) => /no network/.test(s)).length, 1);
+  assert.equal(lines.filter((s) => /network is back/.test(s)).length, 1);
+});
+
+test('a check that finds the socket up says so, one that finds it down does not', async () => {
+  const client = new EventEmitter();
+  const ups = [];
+  const w = watchSocket({ client, intervalMs: 5, now: () => 7, log: quiet, exit() {}, onUp: (at) => ups.push(at) });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(ups[0], 7);
+  client.emit('disconnected');
+  const n = ups.length;
+  await new Promise((r) => setTimeout(r, 30));
+  clearInterval(w.timer);
+  assert.equal(ups.length, n);
 });
